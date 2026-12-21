@@ -7,14 +7,18 @@
 //! `AsyncClient` exposes the same pipeline for `tokio` users.
 //!
 //! ```no_run
+//! # #[cfg(feature = "blocking")]
+//! # fn main() -> Result<(), vidalia::Error> {
 //! use vidalia::Client;
 //!
-//! # fn main() -> Result<(), vidalia::Error> {
 //! let client = Client::new();
 //! let response = client.get("https://example.com").send()?;
 //! println!("{}", response.status());
 //! # Ok(())
 //! # }
+//! #
+//! # #[cfg(not(feature = "blocking"))]
+//! # fn main() {}
 //! ```
 //!
 //! See `DESIGN.md` for architecture details and feature flags.

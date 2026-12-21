@@ -15,6 +15,7 @@ use crate::core::stack::{Handler, Middleware, Stack};
 
 /// Marker type for blocking client builders.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(feature = "blocking"), allow(dead_code))]
 pub struct SyncMode;
 
 /// Marker type for async client builders.

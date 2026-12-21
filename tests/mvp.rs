@@ -2,15 +2,19 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "retry")]
 use std::time::Duration;
 
+#[cfg(feature = "decompress")]
 use bytes::Bytes;
 use http::{header, HeaderValue, Method, StatusCode};
 use vidalia::core::error::Error as CoreError;
 use vidalia::core::options::Options;
 use vidalia::core::response::Response as CoreResponse;
 use vidalia::core::stack::{handler_fn, middleware_fn, Middleware, Next};
-use vidalia::{AsyncClient, Body, Request};
+#[cfg(feature = "decompress")]
+use vidalia::Body;
+use vidalia::{AsyncClient, Request};
 
 #[cfg(feature = "hyper")]
 fn spawn_one_shot_server(response: &'static [u8]) -> std::net::SocketAddr {
@@ -458,7 +462,7 @@ async fn run_decompress_case(encoding: &'static str, encoded: Vec<u8>, expected:
     assert_eq!(resp.text().await.expect("text"), expected);
 }
 
-#[cfg(feature = "gzip")]
+#[cfg(all(feature = "decompress", feature = "gzip"))]
 async fn encode_gzip(data: &[u8]) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let mut encoder =
@@ -468,7 +472,7 @@ async fn encode_gzip(data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "deflate")]
+#[cfg(all(feature = "decompress", feature = "deflate"))]
 async fn encode_deflate(data: &[u8]) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let mut encoder =
@@ -478,7 +482,7 @@ async fn encode_deflate(data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "brotli")]
+#[cfg(all(feature = "decompress", feature = "brotli"))]
 async fn encode_brotli(data: &[u8]) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let mut encoder =
@@ -488,7 +492,7 @@ async fn encode_brotli(data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(all(feature = "decompress", feature = "zstd"))]
 async fn encode_zstd(data: &[u8]) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let mut encoder =

@@ -111,3 +111,27 @@ native-tls = { version = "0.2.18", optional = true }
 tokio = { version = "1.55", features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 hyper = { version = "1.13", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["server", "tokio", "http1", "http2"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[example]]
+name = "sync"
+path = "examples/sync.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "async"
+path = "examples/async.rs"
+
+[[example]]
+name = "custom_middleware"
+path = "examples/custom_middleware.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "mock"
+path = "examples/mock.rs"
+
+[[bench]]
+name = "pipeline"
+path = "benches/pipeline.rs"
+harness = false

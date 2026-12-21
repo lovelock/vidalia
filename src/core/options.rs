@@ -44,6 +44,7 @@ impl HttpVersionPreference {
         }
     }
 
+    #[cfg_attr(not(feature = "http2"), allow(dead_code))]
     pub(crate) fn is_http2_only(self) -> bool {
         matches!(
             self,
@@ -51,6 +52,7 @@ impl HttpVersionPreference {
         )
     }
 
+    #[cfg_attr(not(feature = "http2"), allow(dead_code))]
     pub(crate) fn allows_http2(self) -> bool {
         !matches!(self, HttpVersionPreference::Http1Only)
     }
