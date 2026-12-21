@@ -18,10 +18,10 @@ HttpErrors → Retry → Redirect → Cookies → [用户 .push 的中间件，�
 ```
 
 - `HttpErrors`：把 4xx/5xx 转成 `Error::HttpStatus` 并保留响应，便于 `err.response()?.text()?`。
-- `Retry`：在 `Options.retry` 配置时对幂等请求的重试，按策略重放可重放 body；成功响应写入 `RetryCount` 扩展。
+- `Retry`：在 `Options.retry` 配置时对幂等请求的重试，按策略重放可重放 body；响应体在重试前做有界丢弃（最多 64 KiB / 250 ms）。所有 `Ok` 返回都会写入 `RetryCount`（包含不可重放 body 的 0 次重试提前返回），`Err` 没有响应可挂载扩展。`Retry-After` 会被 `max_delay` 截断。
 - `Redirect`：跟随 301/302/303/307/308，支持相对 `Location`、跨域剥离敏感头、跳数限制，写入 `RedirectHistory` 扩展。
-- `Cookies`：通过 `CookieStore`（内置 `MemoryCookieStore`）维护请求/响应 Cookie。
-- `Decompress`：在应用层看到响应前按 `Content-Encoding` 流式解码 gzip/deflate/brotli/zstd，不整段缓冲。
+- `Cookies`：通过 `CookieStore`（内置 `MemoryCookieStore`）维护请求/响应 Cookie；来自非 HTTPS 源的 `Secure` Cookie 会被忽略且不会覆盖已有 Cookie，拒绝单标签 TLD 形式 `Domain`（不含完整公共后缀列表）。
+- `Decompress`：在应用层看到响应前按 `Content-Encoding` 流式解码 gzip/deflate/brotli/zstd，不整段缓冲；`deflate` 按 RFC 1950 zlib 解码（兼容 raw deflate 回退），空响应/HEAD/204/304/`Content-Length: 0` 不经解码器，解码流中携带的 `Timeout`/`Body` 等错误类型会原样传播。
 - 用户 `.push()` 的中间件位于内置策略与 `Decompress` 之间，因此每次重试/重定向都会重新经过它，且它看到的是已解压的流式响应。
 - `.without_default_middleware()` 可关闭默认内置层，再手动 `push(HttpErrors)`、`push(Retry)` 等。
 
@@ -141,6 +141,28 @@ async fn main() -> Result<(), vidalia::AsyncError> {
 
 需要启用 `mock` feature（省略 `tokio::main` 可用 `# #[tokio::main]` 隐藏）。
 
+## TLS 配置
+
+默认启用 `rustls-tls`（`rustls` + ring + webpki roots）；`native-tls` 为可选后端。两者同时启用时构建脚本会给出编译期 warning，默认选择 rustls；可用 `.tls_backend(TlsBackend::NativeTls)` 显式选择后端。`TlsBackend::Auto` 在仅启用一个后端时自动选择，未启用任何后端则没有 TLS 能力。
+
+```rust
+use vidalia::{AsyncClient, TlsBackend};
+
+fn main() -> Result<(), vidalia::Error> {
+    let client = AsyncClient::builder()
+        .tls_backend(TlsBackend::Rustls)
+        .tls_ca_cert_der(include_bytes!("tests/fixtures/ca.der"))
+        .build()?;
+    let _ = client;
+    Ok(())
+}
+```
+
+- `.tls_config(TlsConfig::new(...))` 一次性传入后端、CA 证书 DER 列表和客户端证书身份。
+- `.tls_ca_cert_der(der)` 追加自定义 CA 根（DER 编码 X.509 证书）；为空且 `verify_tls` 为真时使用 webpki roots（native-tls 使用系统/内置根）。
+- `.tls_client_identity_pkcs8(cert_der, key_pkcs8_der)` 配置 mTLS 客户端证书与 PKCS#8 DER 私钥。
+- `.verify_tls(false)` 禁用证书校验；直连与代理 CONNECT 后的 TLS 握手错误均映射为 `Error::Tls`，TCP/DNS 建连失败才映射为 `Error::Connect`。
+
 ## 代理
 
 配置 `ProxyConfig` 后：
@@ -177,7 +199,7 @@ cargo test
 cargo test --all-features
 cargo test --doc
 
-# 基准（criterion：0/1/5/10 层空中间件、header 修改层、body 直通）
+# 基准（criterion：0/1/5/10 层空中间件、header 修改层（预构造 HeaderName）、body 直通（Bytes/Stream 真实消费）、请求 try_clone 重试成本、阻塞门面开销、裸 hyper-util 基线）
 cargo bench --bench pipeline
 
 # 检查
@@ -187,4 +209,15 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo check --examples
 ```
 
-测试覆盖洋葱顺序与短路、重试、重定向、http_errors、流式解压、Cookie、History、代理（HTTP 转发 + CONNECT 隧道）、同步/异步门面以及计数分配器零拷贝回归门禁（`tests/alloc.rs`）。
+测试覆盖洋葱顺序与短路、重试、重定向、http_errors、流式解压（zlib/raw deflate、空体、错误传播）、Cookie、History、代理（HTTP 转发 + CONNECT 隧道 + 大响应头/407）、同步/异步门面、TLS 配置与计数分配器零拷贝回归门禁（`tests/alloc.rs`）。
+
+### 默认 features 与 `--all-features` 的测试覆盖
+
+- **默认 features**（`blocking,hyper,rustls-tls,http2,redirect,retry,cookies,decompress,json`）下 `cargo test` 运行：
+  - `tests/alloc.rs`（1 条，计数分配器零拷贝门禁）
+  - `tests/mvp.rs`（默认 18 条；按已启用 feature 运行 MVP/管线/解压/重试/重定向/Cookie 用例）
+  - `tests/pipeline.rs`（11 条；已改为使用测试内本地 handler，不再依赖 `mock` feature）
+  - `tests/review_fixes.rs`（默认 24 条；覆盖默认可运行的 H1/H2/M1–M10、L1–L5 等回归，TLS 相关走默认 rustls 后端；`mock`/`proxy`/`history`/`native-tls` 专属用例按 cfg 跳过）
+  - doc tests（1 条）
+  - `tests/proxy.rs` 在默认构建中按 `proxy` feature 门控为 0 条。
+- **`cargo test --all-features`** 额外覆盖：`tests/mvp.rs`（20 条，含 history 等）、`tests/pipeline.rs`（12 条，含 history）、`tests/proxy.rs`（9 条：HTTP absolute-form、CONNECT 隧道、407→`Error::Proxy`、userinfo 去泄漏、大代理响应头、connect_timeout 等）、`tests/review_fixes.rs`（26 条，额外启用 native-tls CA/后端选择/客户端证书等）以及 `tests/alloc.rs`（1 条）与 doc tests（1 条）。

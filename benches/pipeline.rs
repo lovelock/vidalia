@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use futures_util::FutureExt;
-use http::{Method, StatusCode, Uri, Version};
+use http::{HeaderName, Method, StatusCode, Uri, Version};
 use vidalia::core::body::Body;
 use vidalia::core::options::Options;
 use vidalia::core::request::Request;
@@ -30,17 +30,24 @@ fn empty_stack(layer_count: usize) -> Stack {
 }
 
 fn header_stack(layer_count: usize) -> Stack {
+    // Pre-build header names once so the hot path performs no string
+    // formatting/allocation per request.
+    let names: Vec<HeaderName> = (0..layer_count)
+        .map(|index| HeaderName::from_bytes(format!("x-bench-{index}").as_bytes()).unwrap())
+        .collect();
     let mut layers: Vec<Arc<dyn Middleware>> = Vec::with_capacity(layer_count);
-    for index in 0..layer_count {
-        layers.push(Arc::new(middleware_fn(move |mut req, opts, next| async move {
-            let name = format!("x-bench-{index}");
-            if let Ok(name) = http::HeaderName::from_bytes(name.as_bytes()) {
-                req.headers_mut().insert(name, http::HeaderValue::from_static("1"));
+    for name in names {
+        let name = Arc::new(name);
+        layers.push(Arc::new(middleware_fn(move |mut req, opts, next| {
+            let name = name.clone();
+            async move {
+                req.headers_mut()
+                    .insert((*name).clone(), http::HeaderValue::from_static("1"));
+                let mut resp = next.run(req, opts).await?;
+                resp.headers_mut()
+                    .insert("x-bench-done", http::HeaderValue::from_static("1"));
+                Ok(resp)
             }
-            let mut resp = next.run(req, opts).await?;
-            resp.headers_mut()
-                .insert("x-bench-done", http::HeaderValue::from_static("1"));
-            Ok(resp)
         })));
     }
     let handler = handler_fn(|req: Request, _opts: Options| async move {
@@ -114,16 +121,138 @@ fn bench_body_passthrough(c: &mut Criterion) {
         });
     });
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     group.bench_function("stream", |b| {
         b.iter(|| {
-            let req = request(Method::POST, stream_body(BODY_SIZE));
-            let future = stack.execute(req, Options::default());
-            black_box(future.now_or_never().expect("ready").expect("response"))
+            runtime.block_on(async {
+                let req = request(Method::POST, stream_body(BODY_SIZE));
+                let resp = stack.execute(req, Options::default()).await.unwrap();
+                let collected = resp.into_body().collect().await.unwrap();
+                black_box(collected);
+            })
         });
     });
 
     group.finish();
 }
 
-criterion_group!(benches, bench_empty_and_header_layers, bench_body_passthrough);
+fn bench_retry_clone(c: &mut Criterion) {
+    let mut group = c.benchmark_group("retry_clone");
+    for (label, size) in [("empty", 0usize), ("64kib", 64 * 1024)] {
+        let mut req = request(Method::POST, Body::from_bytes(Bytes::from(vec![0xAB; size])));
+        req.headers_mut()
+            .insert("x-retry-bench", http::HeaderValue::from_static("1"));
+        group.bench_function(label, |b| {
+            b.iter(|| {
+                let cloned = req.try_clone().expect("bytes body is replayable");
+                black_box(cloned);
+            });
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(feature = "blocking"))]
+fn bench_blocking_facade(_: &mut Criterion) {}
+
+#[cfg(not(feature = "hyper"))]
+fn bench_hyper_util_baseline(_: &mut Criterion) {}
+
+#[cfg(feature = "blocking")]
+fn bench_blocking_facade(c: &mut Criterion) {
+    use vidalia::Client;
+
+    let handler = handler_fn(|_req: Request, _opts: Options| async move {
+        Ok::<_, vidalia::AsyncError>(Response::new(StatusCode::OK, "ok"))
+    });
+    let client = Client::builder()
+        .base_uri("http://bench.invalid/")
+        .unwrap()
+        .handler(handler)
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("blocking_facade");
+    group.bench_function("sync_client", |b| {
+        b.iter(|| {
+            let resp = client.get("/items").send().unwrap();
+            black_box(resp.bytes().unwrap());
+        });
+    });
+    group.finish();
+}
+
+#[cfg(feature = "hyper")]
+fn bench_hyper_util_baseline(c: &mut Criterion) {
+    use hyper_util::client::legacy::Client as LegacyClient;
+    use hyper_util::rt::TokioExecutor;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vidalia::AsyncClient;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    let bare: LegacyClient<_, String> = LegacyClient::builder(TokioExecutor::new()).build_http();
+    let url = format!("http://{addr}/baseline");
+    let client = AsyncClient::builder().build().unwrap();
+
+    let mut group = c.benchmark_group("network_baseline");
+    group.bench_function("bare_hyper_util", |b| {
+        b.iter(|| {
+            runtime.block_on(async {
+                let req = http::Request::builder()
+                    .method(Method::GET)
+                    .uri(&url)
+                    .body(String::new())
+                    .unwrap();
+                let resp = bare.request(req).await.unwrap();
+                let body = http_body_util::BodyExt::collect(resp.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                black_box(body);
+            })
+        });
+    });
+    group.bench_function("vidalia_async", |b| {
+        b.iter(|| {
+            runtime.block_on(async {
+                let resp = client.get(&url).send().await.unwrap();
+                let body = resp.bytes().await.unwrap();
+                black_box(body);
+            })
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_empty_and_header_layers,
+    bench_body_passthrough,
+    bench_retry_clone,
+    bench_blocking_facade,
+    bench_hyper_util_baseline
+);
 criterion_main!(benches);
