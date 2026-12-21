@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(feature = "rustls-tls")]
+#[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
 use std::time::Instant;
 
 use http::StatusCode;
@@ -564,4 +564,242 @@ async fn h1_connect_timeout_does_not_bound_proxy_response_head() {
         .expect("delay in response head must not be governed by connect_timeout");
     assert_eq!(response.text().await.unwrap(), "ok");
     proxy_handle.abort();
+}
+
+async fn spawn_capture_proxy_at(
+    bind: &str,
+    body: &'static str,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind(bind).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let rec = records.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec.clone();
+            tokio::spawn(async move {
+                let head = read_head(&mut client).await;
+                rec.lock().unwrap().push(head);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = client.write_all(response.as_bytes()).await;
+                let _ = client.shutdown().await;
+            });
+        }
+    });
+    (addr, records, handle)
+}
+
+#[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+async fn spawn_hanging_connect_proxy(
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let rec = records.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec.clone();
+            tokio::spawn(async move {
+                let head = read_head(&mut client).await;
+                rec.lock().unwrap().push(head);
+                // Accept the connection and read the CONNECT request, then
+                // never answer. The client must still honour its deadlines.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(client);
+            });
+        }
+    });
+    (addr, records, handle)
+}
+
+#[cfg(feature = "redirect")]
+async fn spawn_redirect_origin(
+    location: String,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let rec = records.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec.clone();
+            let location = location.clone();
+            tokio::spawn(async move {
+                let head = read_head(&mut stream).await;
+                rec.lock().unwrap().push(head);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, records, handle)
+}
+
+#[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+#[tokio::test]
+async fn r1_total_timeout_bounds_hanging_proxy_connect_stage() {
+    let (proxy_addr, records, handle) = spawn_hanging_connect_proxy().await;
+    let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
+    for (timeout, connect_timeout) in [
+        (Duration::from_millis(150), None),
+        (Duration::from_millis(100), Some(Duration::from_secs(1))),
+    ] {
+        let mut builder = AsyncClient::builder()
+            .proxy(ProxyConfig::new(proxy_url.clone()).unwrap())
+            .verify_tls(false)
+            .timeout(timeout);
+        if let Some(connect_timeout) = connect_timeout {
+            builder = builder.connect_timeout(connect_timeout);
+        }
+        let client = builder.build().unwrap();
+        let started = Instant::now();
+        let err = client
+            .get("https://127.0.0.1:9/")
+            .send()
+            .await
+            .expect_err("proxy never answers CONNECT");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "total timeout fired too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "total timeout did not bound CONNECT stage: {elapsed:?}"
+        );
+        assert!(err.is_timeout(), "expected Timeout, got {err:?}");
+        let timeout_err = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .expect("TimeoutError");
+        assert_eq!(timeout_err.phase(), vidalia::TimeoutPhase::Connect);
+        assert_eq!(timeout_err.duration(), Some(timeout));
+    }
+    assert!(
+        records.lock().unwrap().len() >= 2,
+        "expected two CONNECT attempts"
+    );
+    handle.abort();
+}
+
+#[cfg(feature = "redirect")]
+#[tokio::test]
+async fn r2_redirect_location_userinfo_is_stripped_through_proxy() {
+    let (target_addr, target_heads, target_server) = spawn_origin("through-proxy").await;
+    let (redirect_addr, _redirect_heads, redirect_server) = spawn_redirect_origin(format!(
+        "http://alice:s%40cret@127.0.0.1:{}/next",
+        target_addr.port()
+    ))
+    .await;
+    let (proxy_addr, proxy_records, proxy_server) = spawn_forward_proxy().await;
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://127.0.0.1:{}", proxy_addr.port())).unwrap())
+        .build()
+        .unwrap();
+    let resp = client
+        .get(format!("http://127.0.0.1:{}/start", redirect_addr.port()))
+        .send()
+        .await
+        .expect("redirect via proxy");
+    assert_eq!(resp.text().await.unwrap(), "through-proxy");
+    proxy_server.abort();
+    redirect_server.abort();
+    target_server.abort();
+
+    let target_head = target_heads.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        target_head.contains("authorization: basic ywxpy2u6c0bjcmv0"),
+        "target head was: {target_head}"
+    );
+    assert!(
+        target_head.contains(&format!("host: 127.0.0.1:{}", target_addr.port())),
+        "target head was: {target_head}"
+    );
+    assert!(!target_head.contains("alice"), "target head leaked: {target_head}");
+
+    let records = proxy_records.lock().unwrap().clone();
+    assert!(records.len() >= 2, "expected two proxied requests: {records:?}");
+    assert!(
+        records.iter().all(|head| !head.contains("alice") && !head.contains('@')),
+        "proxy saw userinfo in request: {records:?}"
+    );
+    let target_line = records
+        .iter()
+        .find(|head| {
+            head.starts_with("GET http://127.0.0.1:")
+                && head.contains(&format!(":{}/next", target_addr.port()))
+        })
+        .map(|head| head.lines().next().unwrap_or_default().to_string())
+        .unwrap_or_default();
+    assert!(
+        target_line.contains(&format!("http://127.0.0.1:{}/next", target_addr.port())),
+        "proxy request line was: {target_line}"
+    );
+}
+
+#[tokio::test]
+async fn r3_manual_path_connects_to_ipv6_proxy_and_ipv6_target() {
+    let (proxy_addr, records, handle) = spawn_capture_proxy_at("[::1]:0", "via-v6").await;
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://[::1]:{}", proxy_addr.port())).unwrap())
+        .connect_timeout(Duration::from_secs(2))
+        .on_stats(|_| {})
+        .build()
+        .unwrap();
+    let resp = client
+        .get("http://[::1]:43210/v6?x=1")
+        .send()
+        .await
+        .expect("IPv6 proxy endpoint and target through manual path");
+    assert_eq!(resp.text().await.unwrap(), "via-v6");
+    let head = records.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        head.starts_with("get http://[::1]:43210/v6?x=1 http/1.1"),
+        "proxy head was: {head}"
+    );
+    assert!(
+        head.contains("host: [::1]:43210"),
+        "proxy head was: {head}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn r7_host_header_includes_non_default_port_for_http_443() {
+    let (proxy_addr, records, handle) = spawn_capture_proxy_at("127.0.0.1:0", "port-ok").await;
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://127.0.0.1:{}", proxy_addr.port())).unwrap())
+        .build()
+        .unwrap();
+    let resp = client
+        .get("http://127.0.0.1:443/secure-path")
+        .send()
+        .await
+        .expect("forward proxy response");
+    assert_eq!(resp.text().await.unwrap(), "port-ok");
+    let head = records.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        head.starts_with("get http://127.0.0.1:443/secure-path http/1.1"),
+        "proxy head was: {head}"
+    );
+    assert!(
+        head.contains("host: 127.0.0.1:443"),
+        "Host must keep explicit :443 for http: {head}"
+    );
+    handle.abort();
 }

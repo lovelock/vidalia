@@ -20,6 +20,24 @@ fn core_error_types_are_exported_from_crate_root() {
     let _: vidalia::Result<()> = Ok(());
 }
 
+#[test]
+fn r8_base_uri_rejects_userinfo() {
+    let Err(err) = vidalia::AsyncClient::builder()
+        .base_uri("http://alice:secret@127.0.0.1:1/")
+    else {
+        panic!("base_uri with userinfo must be rejected");
+    };
+    assert!(err.to_string().contains("userinfo"), "err was: {err}");
+    #[cfg(feature = "blocking")]
+    {
+        let Err(err) = vidalia::Client::builder().base_uri("http://alice:secret@127.0.0.1:1/")
+        else {
+            panic!("blocking base_uri with userinfo must be rejected");
+        };
+        assert!(err.to_string().contains("userinfo"), "err was: {err}");
+    }
+}
+
 #[cfg(all(feature = "blocking", not(feature = "hyper"), not(feature = "mock")))]
 mod no_handler_tests {
     use vidalia::Client;
@@ -672,6 +690,294 @@ mod network_tests {
         assert_eq!(resp.text().await.unwrap(), "native");
         server.join().unwrap();
     }
+
+    async fn spawn_keepalive_origin(
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    loop {
+                        let head = read_head(&mut stream).await;
+                        if head.trim().is_empty() {
+                            break;
+                        }
+                        if stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepts, handle)
+    }
+
+    #[tokio::test]
+    async fn r4_on_stats_and_connect_timeout_reuse_pooled_connections() {
+        for with_stats in [true, false] {
+            let (addr, accepts, server) = spawn_keepalive_origin().await;
+            let builder = AsyncClient::builder();
+            let builder = if with_stats {
+                builder.on_stats(|_| {})
+            } else {
+                builder.connect_timeout(Duration::from_secs(2))
+            };
+            let client = builder.build().unwrap();
+            let url = format!("http://127.0.0.1:{}/", addr.port());
+            for _ in 0..2 {
+                let resp = client.get(&url).send().await.expect("response");
+                assert_eq!(resp.text().await.unwrap(), "ok");
+            }
+            assert_eq!(
+                accepts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "connections must be pooled with with_stats={with_stats}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_h1_response_head_delay_still_succeeds_with_on_stats_and_connect_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        let client = AsyncClient::builder()
+            .on_stats(|_| {})
+            .connect_timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{}/slow", addr.port());
+        let resp = client.get(&url).send().await.expect("response");
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r3_manual_path_connects_to_bracketed_ipv6_literal() {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let slot = head_slot.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut stream).await;
+            *slot.lock().unwrap() = Some(head);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv6",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        let client = AsyncClient::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .on_stats(|_| {})
+            .build()
+            .unwrap();
+        let url = format!("http://[::1]:{}/v6", addr.port());
+        let resp = client.get(&url).send().await.expect("IPv6 manual connect");
+        assert_eq!(resp.text().await.unwrap(), "v6");
+        server.await.unwrap();
+        let head = head_slot.lock().unwrap().clone().unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("get /v6 http/1.1"), "head was: {head}");
+        assert!(
+            head.contains(&format!("host: [::1]:{}", addr.port())),
+            "head was: {head}"
+        );
+    }
+
+    #[cfg(feature = "redirect")]
+    #[tokio::test]
+    async fn r2_redirect_location_userinfo_becomes_basic_auth_without_host_leak() {
+        let (target_addr, target_heads, target_server) = spawn_origin("arrived").await;
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let location = format!(
+            "http://alice:s%40cret@127.0.0.1:{}/final",
+            target_addr.port()
+        );
+        let redirect_server = tokio::spawn(async move {
+            let (mut stream, _) = redirect_listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let client = AsyncClient::builder().build().unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/start", redirect_addr.port()))
+            .send()
+            .await
+            .expect("redirect followed");
+        assert_eq!(resp.text().await.unwrap(), "arrived");
+        redirect_server.await.unwrap();
+        target_server.abort();
+        let head = target_heads.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(
+            head.contains("authorization: basic ywxpy2u6c0bjcmv0"),
+            "head was: {head}"
+        );
+        assert!(
+            head.contains(&format!("host: 127.0.0.1:{}", target_addr.port())),
+            "head was: {head}"
+        );
+        assert!(!head.contains("alice"), "head leaked userinfo: {head}");
+        assert!(!head.contains('@'), "head leaked userinfo: {head}");
+    }
+
+    #[cfg(feature = "redirect")]
+    #[tokio::test]
+    async fn r9_disabled_http_errors_does_not_leave_final_request_info_extension() {
+        let (target_addr, _target_heads, target_server) = spawn_origin("done").await;
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let location = format!("http://127.0.0.1:{}/final", target_addr.port());
+        let redirect_server = tokio::spawn(async move {
+            let (mut stream, _) = redirect_listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let client = AsyncClient::builder().build().unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/start", redirect_addr.port()))
+            .http_errors(false)
+            .send()
+            .await
+            .expect("302 followed to 200");
+        let dump = format!("{:?}", resp.extensions());
+        assert!(
+            !dump.contains("FinalRequestInfo"),
+            "internal extension leaked: {dump}"
+        );
+        assert_eq!(resp.text().await.unwrap(), "done");
+        redirect_server.await.unwrap();
+        target_server.abort();
+
+        // Also verify a directly returned 4xx does not leak the extension when
+        // status-to-error conversion is disabled.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/missing", addr.port()))
+            .http_errors(false)
+            .send()
+            .await
+            .expect("404 returned as response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let dump = format!("{:?}", resp.extensions());
+        assert!(!dump.contains("FinalRequestInfo"), "extension leaked: {dump}");
+        server.await.unwrap();
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[tokio::test]
+    async fn r6_manual_tls_failure_preserves_source() {
+        let (addr, server) = spawn_tls_origin(false, "unused");
+        let client = AsyncClient::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let err = client
+            .get(&url)
+            .send()
+            .await
+            .expect_err("untrusted certificate must fail");
+        assert!(err.is::<TlsError>(), "expected TlsError, got {err}");
+        let tls = err.downcast_ref::<TlsError>().expect("TlsError");
+        assert!(
+            std::error::Error::source(tls).is_some(),
+            "manual TLS error lost its source: {tls}"
+        );
+        let _ = server.join();
+    }
+
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    #[tokio::test]
+    async fn r1_total_timeout_bounds_manual_connect_and_tls_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        });
+        let client = AsyncClient::builder()
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_millis(100))
+            .verify_tls(false)
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let err = client
+            .get(format!("https://127.0.0.1:{}/", addr.port()))
+            .send()
+            .await
+            .expect_err("total timeout must bound manual TLS handshake");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "waited too long: {:?}",
+            started.elapsed()
+        );
+        let timeout = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .expect("timeout error");
+        assert_eq!(timeout.phase(), TimeoutPhase::Connect);
+        assert_eq!(timeout.duration(), Some(Duration::from_millis(100)));
+        server.abort();
+    }
+
+    #[cfg(all(not(feature = "rustls-tls"), not(feature = "native-tls")))]
+    #[tokio::test]
+    async fn r11_https_without_tls_feature_is_tls_error() {
+        let client = AsyncClient::builder().build().unwrap();
+        let err = client
+            .get("https://127.0.0.1:9/")
+            .send()
+            .await
+            .expect_err("HTTPS requires TLS support");
+        assert!(err.is::<vidalia::TlsError>(), "expected TlsError, got {err}");
+        assert!(err.to_string().contains("feature"), "err was: {err}");
+    }
 }
 
 #[cfg(feature = "decompress")]
@@ -984,6 +1290,69 @@ mod blocking_tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn r10_cached_failure_preserves_source_and_failed_body_is_replayed() {
+        use std::error::Error as _;
+
+        #[derive(Debug)]
+        struct RootCause;
+        impl std::fmt::Display for RootCause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("root-cause")
+            }
+        }
+        impl std::error::Error for RootCause {}
+
+        fn failing_client() -> Client {
+            let handler = handler_fn(|_req, _opts| async {
+                let err = CoreError::Other(Box::new(RootCause));
+                let body =
+                    Body::from_stream(stream::once(async move { Err(err) }));
+                Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
+            });
+            blocking_client_with(handler)
+        }
+
+        let client = failing_client();
+        let resp = client.get("/broken").send().expect("response");
+        let first = resp.bytes().expect_err("first read fails");
+        assert_eq!(
+            first.source().map(|s| s.to_string()).as_deref(),
+            Some("root-cause"),
+            "first failure lost source: {first}"
+        );
+        let second = resp.bytes().expect_err("second read fails");
+        assert_eq!(
+            second.source().map(|s| s.to_string()).as_deref(),
+            Some("root-cause"),
+            "cached failure lost source: {second}"
+        );
+
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 8];
+        let io_err = std::io::Read::read(&mut reader, &mut buf)
+            .expect_err("reader must replay the failure, not EOF");
+        assert!(
+            io_err.to_string().contains("root-cause"),
+            "reader error was: {io_err}"
+        );
+
+        let client = failing_client();
+        let resp = client.get("/broken-body").send().expect("response");
+        let _ = resp.bytes().expect_err("read fails");
+        let body = resp.into_body();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(body.collect())
+            .expect_err("into_body must yield the cached error, not an empty body");
+        assert!(
+            format!("{err}").contains("root-cause"),
+            "body error was: {err}"
+        );
     }
 }
 

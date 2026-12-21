@@ -40,7 +40,7 @@ fn percent_decode(input: &str) -> Result<String> {
     })
 }
 
-fn extract_userinfo(url: &mut Url) -> Result<Option<(String, String)>> {
+pub(crate) fn extract_userinfo(url: &mut Url) -> Result<Option<(String, String)>> {
     let raw_user = url.username();
     let raw_password = url.password();
     if raw_user.is_empty() && raw_password.is_none() {
@@ -105,35 +105,6 @@ pub(crate) fn resolve_uri(
     url.set_fragment(None);
     let userinfo = extract_userinfo(&mut url)?;
     Ok((url, userinfo))
-}
-
-/// Parse and validate a base URI for a client builder.
-#[allow(dead_code)]
-pub(crate) fn parse_base_uri(raw: &str) -> Result<Url> {
-    let mut url = Url::parse(raw).map_err(|e| {
-        crate::core::error::BuilderError::with_source(format!("invalid base URI {raw:?}"), e)
-    })?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(crate::core::error::BuilderError::new(format!(
-            "unsupported base URI scheme {:?}",
-            url.scheme()
-        ))
-        .into());
-    }
-    if url.host_str().is_none() {
-        return Err(crate::core::error::BuilderError::new(
-            "base URI is missing a host",
-        )
-        .into());
-    }
-    url.set_fragment(None);
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(crate::core::error::BuilderError::new(
-            "base URI must not contain userinfo; pass credentials via request URL or auth builder",
-        )
-        .into());
-    }
-    Ok(url)
 }
 
 /// A collection of key/value pairs accepted by `.query(..)` and `.form(..)`.

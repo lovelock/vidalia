@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -12,7 +13,10 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
 use futures_util::{StreamExt, TryStreamExt};
-use http::{Method, Request as HttpRequest, Response as HttpResponse, StatusCode, Uri, Version};
+use http::{
+    HeaderMap, HeaderValue, Method, Request as HttpRequest, Response as HttpResponse, StatusCode, Uri,
+    Version,
+};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
@@ -23,10 +27,8 @@ use crate::core::error::{
     TlsError,
 };
 use crate::core::options::{
-    Direction, HttpVersionPreference, Options, Progress, TransferStats,
+    Direction, HttpVersionPreference, Options, Progress, ProxyConfig, TransferStats,
 };
-#[cfg(feature = "proxy")]
-use crate::core::options::ProxyConfig;
 use crate::core::request::Request;
 use crate::core::response::Response;
 use crate::core::stack::Handler;
@@ -124,10 +126,186 @@ struct PoolKey {
     http_version: HttpVersionPreference,
 }
 
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ManualKey {
+    scheme: &'static str,
+    host: String,
+    port: u16,
+    proxy: Option<ProxyConfig>,
+    verify_tls: bool,
+    http_version: HttpVersionPreference,
+}
+
+#[derive(Default)]
+struct ManualPoolEntry {
+    h1: Vec<hyper::client::conn::http1::SendRequest<HyperBody>>,
+    #[cfg(feature = "http2")]
+    h2: Vec<hyper::client::conn::http2::SendRequest<HyperBody>>,
+}
+
+#[derive(Default)]
+struct ManualPool {
+    entries: Mutex<HashMap<ManualKey, ManualPoolEntry>>,
+}
+
+enum PooledManual {
+    H1(hyper::client::conn::http1::SendRequest<HyperBody>),
+    #[cfg(feature = "http2")]
+    H2(hyper::client::conn::http2::SendRequest<HyperBody>),
+}
+
+enum PooledOutcome {
+    Response(HttpResponse<TransportBody>),
+    Stale(HttpRequest<HyperBody>),
+}
+
+impl ManualPool {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&self, key: &ManualKey, opts: &Options, force_http2: bool) -> Option<PooledManual> {
+        #[cfg(feature = "http2")]
+        let allow_h2 = force_http2 || opts.http_version.allows_http2();
+        #[cfg(not(feature = "http2"))]
+        let allow_h2 = {
+            let _ = force_http2;
+            false
+        };
+        let allow_h1 = !opts.http_version.is_http2_only() && !force_http2;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(key)?;
+
+        #[cfg(feature = "http2")]
+        if allow_h2 {
+            while let Some(sender) = entry.h2.last() {
+                if sender.is_closed() {
+                    entry.h2.pop();
+                } else {
+                    return Some(PooledManual::H2(sender.clone()));
+                }
+            }
+        }
+
+        if allow_h1 {
+            while let Some(sender) = entry.h1.pop() {
+                if !sender.is_closed() {
+                    if entry.h1.is_empty() && !Self::has_h2(entry) {
+                        guard.remove(key);
+                    }
+                    return Some(PooledManual::H1(sender));
+                }
+            }
+        }
+
+        if entry.h1.is_empty() && !Self::has_h2(entry) {
+            guard.remove(key);
+        } else {
+            let _ = allow_h2;
+        }
+        None
+    }
+
+    #[cfg(feature = "http2")]
+    fn has_h2(entry: &ManualPoolEntry) -> bool {
+        !entry.h2.is_empty()
+    }
+
+    #[cfg(not(feature = "http2"))]
+    fn has_h2(_entry: &ManualPoolEntry) -> bool {
+        false
+    }
+
+    fn put_h1(&self, key: ManualKey, sender: hyper::client::conn::http1::SendRequest<HyperBody>) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key).or_default().h1.push(sender);
+    }
+
+    #[cfg(feature = "http2")]
+    fn put_h2(&self, key: ManualKey, sender: hyper::client::conn::http2::SendRequest<HyperBody>) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key).or_default().h2.push(sender);
+    }
+}
+
+struct H1Return {
+    sender: Option<hyper::client::conn::http1::SendRequest<HyperBody>>,
+    pool: Arc<ManualPool>,
+    key: ManualKey,
+}
+
+impl H1Return {
+    fn finish(mut self) {
+        if let Some(sender) = self.sender.take() {
+            self.pool.put_h1(self.key.clone(), sender);
+        }
+    }
+}
+
+/// Response body wrapper that returns a reusable HTTP/1.1 sender to the
+/// manual pool once the response body has been completely consumed.
+struct TransportBody {
+    inner: hyper::body::Incoming,
+    h1_return: Option<H1Return>,
+}
+
+impl TransportBody {
+    fn direct(inner: hyper::body::Incoming) -> Self {
+        Self {
+            inner,
+            h1_return: None,
+        }
+    }
+
+    fn with_h1(inner: hyper::body::Incoming, h1_return: H1Return) -> Self {
+        Self {
+            inner,
+            h1_return: Some(h1_return),
+        }
+    }
+}
+
+impl HttpBody for TransportBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, hyper::Error>>> {
+        let this = self.get_mut();
+        let frame = Pin::new(&mut this.inner).poll_frame(cx);
+        match &frame {
+            Poll::Ready(None) => {
+                if let Some(ret) = this.h1_return.take() {
+                    ret.finish();
+                }
+            }
+            Poll::Ready(Some(Err(_))) => {
+                // A protocol/body error usually means the connection is not
+                // reusable; dropping the sender closes it.
+                this.h1_return = None;
+            }
+            _ => {}
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        HttpBody::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        HttpBody::size_hint(&self.inner)
+    }
+}
+
 /// The default `hyper` transport handler.
 pub struct HyperHandler {
     tls: TlsConfig,
     clients: Mutex<HashMap<PoolKey, Arc<dyn HyperClient>>>,
+    manual_pool: Arc<ManualPool>,
 }
 
 impl HyperHandler {
@@ -136,6 +314,7 @@ impl HyperHandler {
         Self {
             tls: TlsConfig::default(),
             clients: Mutex::new(HashMap::new()),
+            manual_pool: Arc::new(ManualPool::new()),
         }
     }
 
@@ -165,6 +344,7 @@ impl HyperHandler {
         Ok(Self {
             tls: tls.clone(),
             clients: Mutex::new(HashMap::new()),
+            manual_pool: Arc::new(ManualPool::new()),
         })
     }
 
@@ -203,8 +383,16 @@ impl HyperHandler {
             }
         }
 
+        #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
+        if req.uri().scheme_str() == Some("https") {
+            return Err(Error::Tls(TlsError::new(
+                "HTTPS requires the `rustls-tls` or `native-tls` feature",
+            )));
+        }
+
         let start = Instant::now();
-        let (method, uri, headers, body, _extensions, _version) = req.into_parts();
+        let (method, mut uri, mut headers, body, _extensions, _version) = req.into_parts();
+        sanitize_uri_userinfo(&mut uri, &mut headers)?;
         let ctx = Arc::new(TransferContext::new(
             start,
             method.clone(),
@@ -239,10 +427,7 @@ impl HyperHandler {
             Version::HTTP_11
         };
 
-        let mut http_req = HttpRequest::new(HyperBody {
-            inner: body,
-            progress,
-        });
+        let mut http_req = HttpRequest::new(HyperBody { inner: body, progress });
         *http_req.method_mut() = method;
         *http_req.uri_mut() = uri.clone();
         *http_req.headers_mut() = headers;
@@ -251,13 +436,22 @@ impl HyperHandler {
         let total_deadline = opts.timeout.map(|d| start + d);
         let connect_deadline = opts.connect_timeout.map(|d| start + d);
 
-        // A manual connection gives precise connect-phase semantics, real
-        // connect timing, CONNECT tunnel control and proxy error mapping. The
-        // pooled legacy client remains the fast path for plain direct requests.
-        let needs_manual = opts.proxy.is_some() || opts.connect_timeout.is_some() || opts.on_stats.is_some();
+        // A manual connection path gives precise connect-phase semantics,
+        // real connect timing, CONNECT tunnel control and proxy error mapping.
+        // It keeps its own reusable connection pool so per-request options do
+        // not degenerate into a new TCP/TLS connection per request.
+        let needs_manual =
+            opts.proxy.is_some() || opts.connect_timeout.is_some() || opts.on_stats.is_some();
         let result = if needs_manual {
-            self.send_manual(http_req, &opts, &ctx, start, total_deadline, connect_deadline)
-                .await
+            self.send_manual(
+                http_req,
+                &opts,
+                &ctx,
+                start,
+                total_deadline,
+                connect_deadline,
+            )
+            .await
         } else {
             self.send_via_legacy(http_req, &opts, total_deadline).await
         };
@@ -272,7 +466,9 @@ impl HyperHandler {
 
         #[cfg(feature = "proxy")]
         if let Some(proxy) = opts.proxy.as_ref() {
-            if uri.scheme_str() == Some("http") && incoming.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            if uri.scheme_str() == Some("http")
+                && incoming.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            {
                 let err = Error::Proxy(ProxyError::new(format!(
                     "proxy at {}:{} requires authentication (HTTP 407)",
                     proxy.host(),
@@ -285,13 +481,16 @@ impl HyperHandler {
 
         let (parts, incoming_body) = incoming.into_parts();
         ctx.on_headers(parts.status, parts.version);
-        let raw_stream = incoming_body
-            .into_data_stream()
-            .map_err(|e| Error::Body(BodyError::with_source(format!("response body error: {e}"), e)));
+        let raw_stream = incoming_body.into_data_stream().map_err(|e| {
+            Error::Body(BodyError::with_source(
+                format!("response body error: {e}"),
+                e,
+            ))
+        });
         let body = Body::from_stream(raw_stream);
 
-        let total = header_content_length(&parts.headers)
-            .or_else(|| http_body::Body::size_hint(&body).exact());
+        let total =
+            header_content_length(&parts.headers).or_else(|| http_body::Body::size_hint(&body).exact());
         let body = wrap_response_body(body, ctx, total_deadline, total, opts.timeout);
 
         Ok(Response::from_parts(
@@ -308,7 +507,7 @@ impl HyperHandler {
         http_req: HttpRequest<HyperBody>,
         opts: &Options,
         total_deadline: Option<Instant>,
-    ) -> Result<HttpResponse<hyper::body::Incoming>> {
+    ) -> Result<HttpResponse<TransportBody>> {
         let key = PoolKey {
             verify_tls: opts.verify_tls,
             http_version: opts.http_version,
@@ -319,20 +518,62 @@ impl HyperHandler {
         // headers on this path; TCP connect timeouts are handled by the
         // connector itself.
         let fut = client.request(http_req);
-        let result = match total_deadline {
+        let incoming = match total_deadline {
             Some(deadline) => {
                 match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await
                 {
-                    Ok(res) => res.map_err(|err| map_legacy_error(err, opts)),
-                    Err(_) => Err(Error::Timeout(TimeoutError::new(
-                        TimeoutPhase::ResponseHead,
-                        opts.timeout,
-                    ))),
+                    Ok(res) => res.map_err(|err| map_legacy_error(err, opts))?,
+                    Err(_) => {
+                        return Err(Error::Timeout(TimeoutError::new(
+                            TimeoutPhase::ResponseHead,
+                            opts.timeout,
+                        )))
+                    }
                 }
             }
-            None => fut.await.map_err(|err| map_legacy_error(err, opts)),
+            None => fut.await.map_err(|err| map_legacy_error(err, opts))?,
         };
-        result
+        Ok(incoming.map(TransportBody::direct))
+    }
+
+    async fn send_pooled(
+        &self,
+        key: &ManualKey,
+        conn: PooledManual,
+        req: HttpRequest<HyperBody>,
+        opts: &Options,
+        total_deadline: Option<Instant>,
+        forward_proxy: bool,
+    ) -> Result<PooledOutcome> {
+        match conn {
+            PooledManual::H1(mut sender) => {
+                if !await_h1_ready(&mut sender, total_deadline, opts).await? {
+                    return Ok(PooledOutcome::Stale(req));
+                }
+                let prepared = prepare_request(req, forward_proxy, false);
+                let result =
+                    with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
+                let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+                let h1_return = H1Return {
+                    sender: Some(sender),
+                    pool: self.manual_pool.clone(),
+                    key: key.clone(),
+                };
+                Ok(PooledOutcome::Response(
+                    response.map(move |inner| TransportBody::with_h1(inner, h1_return)),
+                ))
+            }
+            #[cfg(feature = "http2")]
+            PooledManual::H2(mut sender) => {
+                let prepared = prepare_request(req, forward_proxy, true);
+                let result =
+                    with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
+                let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+                Ok(PooledOutcome::Response(
+                    response.map(TransportBody::direct),
+                ))
+            }
+        }
     }
 
     async fn send_manual(
@@ -343,11 +584,11 @@ impl HyperHandler {
         start: Instant,
         total_deadline: Option<Instant>,
         connect_deadline: Option<Instant>,
-    ) -> Result<HttpResponse<hyper::body::Incoming>> {
+    ) -> Result<HttpResponse<TransportBody>> {
         let uri = req.uri().clone();
-        let scheme = uri.scheme_str().ok_or_else(|| {
-            Error::Connect(ConnectError::new("request URI must have a scheme"))
-        })?;
+        let scheme = uri
+            .scheme_str()
+            .ok_or_else(|| Error::Connect(ConnectError::new("request URI must have a scheme")))?;
         let host = uri
             .host()
             .ok_or_else(|| Error::Connect(ConnectError::new("request URI must have a host")))?
@@ -380,16 +621,50 @@ impl HyperHandler {
         }
 
         let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
-        let tcp = tcp_connect_direct(&host, port, opts, connect_deadline).await?;
+        let key = ManualKey {
+            scheme: if is_https { "https" } else { "http" },
+            host: host.clone(),
+            port,
+            proxy: None,
+            verify_tls: opts.verify_tls,
+            http_version: opts.http_version,
+        };
+
+        let mut req_slot = Some(req);
+        if let Some(pooled) = self
+            .manual_pool
+            .take(&key, opts, req_slot.as_ref().is_some_and(|r| r.version() == Version::HTTP_2))
+        {
+            let taken = req_slot.take().expect("request present");
+            match self
+                .send_pooled(&key, pooled, taken, opts, total_deadline, false)
+                .await?
+            {
+                PooledOutcome::Response(resp) => return Ok(resp),
+                PooledOutcome::Stale(req) => req_slot = Some(req),
+            }
+        }
+        let req = req_slot.take().expect("request present");
+
+        let tcp =
+            tcp_connect_direct(&host, port, opts, total_deadline, connect_deadline).await?;
         let stream = PrefixedStream::new(tcp, Vec::new());
         let stream = if is_https {
-            self.tls_handshake(stream, &host, opts, connect_deadline, false)
-                .await?
+            self.tls_handshake(
+                stream,
+                &host,
+                opts,
+                total_deadline,
+                connect_deadline,
+                false,
+            )
+            .await?
         } else {
             ManualStream::Plain(stream)
         };
         ctx.set_connect_time(start.elapsed());
-        send_on_stream(req, stream, opts, total_deadline, false).await
+        self.send_on_new_stream(req, stream, opts, total_deadline, key, false)
+            .await
     }
 
     #[cfg(feature = "proxy")]
@@ -405,64 +680,169 @@ impl HyperHandler {
         connect_deadline: Option<Instant>,
         host: &str,
         is_https: bool,
-    ) -> Result<HttpResponse<hyper::body::Incoming>> {
-        let tcp = tcp_connect_proxy(proxy, opts, connect_deadline).await?;
-
+    ) -> Result<HttpResponse<TransportBody>> {
+        let port = req
+            .uri()
+            .port_u16()
+            .unwrap_or(if is_https { 443 } else { 80 });
         if !is_https {
-            let port = req.uri().port_u16().unwrap_or(80);
-            // Plain HTTP through a forward proxy: absolute-form request target
-            // and optional proxy authentication.
             if let Some(auth) = proxy.proxy_authorization() {
                 if !req.headers().contains_key(http::header::PROXY_AUTHORIZATION) {
                     req.headers_mut()
                         .insert(http::header::PROXY_AUTHORIZATION, auth);
                 }
             }
-            if !req.headers().contains_key(http::header::HOST) {
-                add_host_header(&mut req, host, port);
+        }
+        let key = ManualKey {
+            scheme: if is_https { "https" } else { "http" },
+            host: host.to_string(),
+            port,
+            proxy: Some(proxy.clone()),
+            verify_tls: opts.verify_tls,
+            http_version: opts.http_version,
+        };
+
+        let mut req_slot = Some(req);
+        if let Some(pooled) = self
+            .manual_pool
+            .take(&key, opts, req_slot.as_ref().is_some_and(|r| r.version() == Version::HTTP_2))
+        {
+            let taken = req_slot.take().expect("request present");
+            match self
+                .send_pooled(&key, pooled, taken, opts, total_deadline, !is_https)
+                .await?
+            {
+                PooledOutcome::Response(resp) => return Ok(resp),
+                PooledOutcome::Stale(req) => req_slot = Some(req),
             }
+        }
+        let req = req_slot.take().expect("request present");
+
+        let tcp = tcp_connect_proxy(proxy, opts, total_deadline, connect_deadline).await?;
+
+        if !is_https {
             ctx.set_connect_time(start.elapsed());
-            return send_on_stream(
-                req,
-                ManualStream::Plain(PrefixedStream::new(tcp, Vec::new())),
-                opts,
-                total_deadline,
-                true,
-            )
-            .await;
+            return self
+                .send_on_new_stream(
+                    req,
+                    ManualStream::Plain(PrefixedStream::new(tcp, Vec::new())),
+                    opts,
+                    total_deadline,
+                    key,
+                    true,
+                )
+                .await;
         }
 
-        let port = req.uri().port_u16().unwrap_or(443);
         let tunnel_authority = authority_with_port(host, port);
-        let (tunnel_stream, ()) =
-            connect_tunnel(tcp, proxy, &tunnel_authority, opts, connect_deadline).await?;
+        let (tunnel_stream, ()) = connect_tunnel(
+            tcp,
+            proxy,
+            &tunnel_authority,
+            opts,
+            total_deadline,
+            connect_deadline,
+        )
+        .await?;
         let stream = self
-            .tls_handshake(tunnel_stream, host, opts, connect_deadline, true)
+            .tls_handshake(
+                tunnel_stream,
+                host,
+                opts,
+                total_deadline,
+                connect_deadline,
+                true,
+            )
             .await?;
         ctx.set_connect_time(start.elapsed());
-        send_on_stream(req, stream, opts, total_deadline, false).await
+        self.send_on_new_stream(req, stream, opts, total_deadline, key, false)
+            .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn send_on_new_stream(
+        &self,
+        req: HttpRequest<HyperBody>,
+        stream: ManualStream,
+        opts: &Options,
+        total_deadline: Option<Instant>,
+        key: ManualKey,
+        forward_proxy: bool,
+    ) -> Result<HttpResponse<TransportBody>> {
+        #[cfg(feature = "http2")]
+        let use_h2 = req.version() == Version::HTTP_2
+            || (opts.http_version.allows_http2()
+                && !opts.http_version.is_http2_only()
+                && stream.negotiated_h2());
+        #[cfg(not(feature = "http2"))]
+        let use_h2 = false;
+        let prepared = prepare_request(req, forward_proxy, use_h2);
+        if use_h2 {
+            #[cfg(feature = "http2")]
+            {
+                let handshake = hyper::client::conn::http2::Builder::new(tokio_executor())
+                    .handshake(TokioIo::new(stream));
+                let (mut sender, conn) =
+                    with_total_deadline(handshake, total_deadline, opts)
+                        .await?
+                        .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                self.manual_pool.put_h2(key, sender.clone());
+                let result =
+                    with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
+                let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+                Ok(response.map(TransportBody::direct))
+            }
+            #[cfg(not(feature = "http2"))]
+            {
+                unreachable!()
+            }
+        } else {
+            let handshake = hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(stream));
+            let (mut sender, conn) = with_total_deadline(handshake, total_deadline, opts)
+                .await?
+                .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let result =
+                with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
+            let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+            let h1_return = H1Return {
+                sender: Some(sender),
+                pool: self.manual_pool.clone(),
+                key,
+            };
+            Ok(response.map(move |inner| TransportBody::with_h1(inner, h1_return)))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn tls_handshake(
         &self,
         stream: PrefixedStream,
         host: &str,
         opts: &Options,
-        deadline: Option<Instant>,
+        total_deadline: Option<Instant>,
+        connect_deadline: Option<Instant>,
         for_proxy: bool,
     ) -> Result<ManualStream> {
-        let _ = opts;
-        let backend = self
-            .tls
-            .resolve_backend()
-            .map_err(Error::Builder)?;
+        let deadline = stage_deadline(
+            total_deadline,
+            opts.timeout,
+            connect_deadline,
+            opts.connect_timeout,
+        );
+        let backend = self.tls.resolve_backend().map_err(Error::Builder)?;
         match backend {
             #[cfg(feature = "rustls-tls")]
             TlsBackend::Rustls => {
                 let alpn = alpn_protocols(opts);
                 let config = Arc::new(build_rustls_config(&self.tls, opts.verify_tls, alpn)?);
                 let server_name = rustls::pki_types::ServerName::try_from(
-                    host.trim_start_matches('[').trim_end_matches(']').to_string(),
+                    strip_brackets(host).to_string(),
                 )
                 .map_err(|e| {
                     Error::Tls(TlsError::with_source(
@@ -473,18 +853,13 @@ impl HyperHandler {
                 let fut = tokio_rustls::TlsConnector::from(config).connect(server_name, stream);
                 let tls = match deadline {
                     Some(d) => match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(d),
+                        tokio::time::Instant::from_std(d.at),
                         fut,
                     )
                     .await
                     {
                         Ok(res) => res,
-                        Err(_) => {
-                            return Err(Error::Timeout(TimeoutError::new(
-                                TimeoutPhase::Connect,
-                                opts.connect_timeout,
-                            )));
-                        }
+                        Err(_) => return Err(deadline_timeout(d)),
                     },
                     None => fut.await,
                 }
@@ -496,24 +871,16 @@ impl HyperHandler {
                 let alpn = alpn_protocols(opts);
                 let connector = build_native_tls_connector(&self.tls, opts.verify_tls, &alpn)?;
                 let connector = tokio_native_tls::TlsConnector::from(connector);
-                let fut = connector.connect(
-                    host.trim_start_matches('[').trim_end_matches(']'),
-                    stream,
-                );
+                let fut = connector.connect(strip_brackets(host), stream);
                 let tls = match deadline {
                     Some(d) => match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(d),
+                        tokio::time::Instant::from_std(d.at),
                         fut,
                     )
                     .await
                     {
                         Ok(res) => res,
-                        Err(_) => {
-                            return Err(Error::Timeout(TimeoutError::new(
-                                TimeoutPhase::Connect,
-                                opts.connect_timeout,
-                            )));
-                        }
+                        Err(_) => return Err(deadline_timeout(d)),
                     },
                     None => fut.await,
                 }
@@ -621,16 +988,6 @@ fn source_has_tls_error(err: &(dyn std::error::Error + 'static)) -> bool {
         source.source().map(walk).unwrap_or(false)
     }
     walk(err)
-}
-
-#[allow(dead_code)]
-fn tls_classify(e: impl std::fmt::Display, for_proxy: bool) -> Error {
-    let message = if for_proxy {
-        format!("TLS handshake via proxy failed: {e}")
-    } else {
-        format!("TLS handshake failed: {e}")
-    };
-    Error::Tls(TlsError::new(message))
 }
 
 // ---------------------------------------------------------------------------
@@ -769,24 +1126,142 @@ impl tokio::io::AsyncWrite for ManualStream {
     }
 }
 
-fn connect_timeout_error(opts: &Options) -> Error {
-    Error::Timeout(TimeoutError::new(
-        TimeoutPhase::Connect,
-        opts.connect_timeout,
-    ))
+#[derive(Clone, Copy)]
+struct StageDeadline {
+    at: Instant,
+    phase: TimeoutPhase,
+    duration: Option<Duration>,
+}
+
+fn stage_deadline(
+    total_deadline: Option<Instant>,
+    total_duration: Option<Duration>,
+    connect_deadline: Option<Instant>,
+    connect_duration: Option<Duration>,
+) -> Option<StageDeadline> {
+    match (connect_deadline, total_deadline) {
+        (Some(connect), Some(total)) => {
+            if connect <= total {
+                Some(StageDeadline {
+                    at: connect,
+                    phase: TimeoutPhase::Connect,
+                    duration: connect_duration,
+                })
+            } else {
+                Some(StageDeadline {
+                    at: total,
+                    phase: TimeoutPhase::Connect,
+                    duration: total_duration,
+                })
+            }
+        }
+        (Some(connect), None) => Some(StageDeadline {
+            at: connect,
+            phase: TimeoutPhase::Connect,
+            duration: connect_duration,
+        }),
+        (None, Some(total)) => Some(StageDeadline {
+            at: total,
+            phase: TimeoutPhase::Connect,
+            duration: total_duration,
+        }),
+        (None, None) => None,
+    }
+}
+
+fn deadline_timeout(deadline: StageDeadline) -> Error {
+    Error::Timeout(TimeoutError::new(deadline.phase, deadline.duration))
+}
+
+async fn with_total_deadline<F: std::future::Future>(
+    fut: F,
+    total_deadline: Option<Instant>,
+    opts: &Options,
+) -> Result<F::Output> {
+    match total_deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await {
+                Ok(output) => Ok(output),
+                Err(_) => Err(Error::Timeout(TimeoutError::new(
+                    TimeoutPhase::ResponseHead,
+                    opts.timeout,
+                ))),
+            }
+        }
+        None => Ok(fut.await),
+    }
+}
+
+async fn await_h1_ready(
+    sender: &mut hyper::client::conn::http1::SendRequest<HyperBody>,
+    total_deadline: Option<Instant>,
+    opts: &Options,
+) -> Result<bool> {
+    let ready = sender.ready();
+    match total_deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ready).await {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(_)) => Ok(false),
+                Err(_) => Err(Error::Timeout(TimeoutError::new(
+                    TimeoutPhase::ResponseHead,
+                    opts.timeout,
+                ))),
+            }
+        }
+        None => Ok(ready.await.is_ok()),
+    }
+}
+
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Connect to a host that may be a DNS name, a bare IP literal, a bracketed
+/// IPv6 literal (`[::1]`) or an IPv6 literal with a zone id (`[fe80::1%3]`).
+async fn connect_tcp(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    let bare = strip_brackets(host);
+    if let Some((addr, zone)) = bare.rsplit_once('%') {
+        if let Ok(ip) = addr.parse::<Ipv6Addr>() {
+            let scope: u32 = zone.parse().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid IPv6 zone id {zone:?}"),
+                )
+            })?;
+            return tokio::net::TcpStream::connect(SocketAddr::V6(SocketAddrV6::new(
+                ip, port, 0, scope,
+            )))
+            .await;
+        }
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return tokio::net::TcpStream::connect(SocketAddr::new(ip, port)).await;
+    }
+    tokio::net::TcpStream::connect((bare, port)).await
 }
 
 async fn tcp_connect_direct(
     host: &str,
     port: u16,
     opts: &Options,
-    deadline: Option<Instant>,
+    total_deadline: Option<Instant>,
+    connect_deadline: Option<Instant>,
 ) -> Result<tokio::net::TcpStream> {
-    let fut = tokio::net::TcpStream::connect((host, port));
+    let deadline = stage_deadline(
+        total_deadline,
+        opts.timeout,
+        connect_deadline,
+        opts.connect_timeout,
+    );
+    let fut = connect_tcp(host, port);
     let joined = match deadline {
-        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d), fut).await {
+        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut).await
+        {
             Ok(res) => res,
-            Err(_) => return Err(connect_timeout_error(opts)),
+            Err(_) => return Err(deadline_timeout(d)),
         },
         None => fut.await,
     };
@@ -802,19 +1277,31 @@ async fn tcp_connect_direct(
 async fn tcp_connect_proxy(
     proxy: &ProxyConfig,
     opts: &Options,
-    deadline: Option<Instant>,
+    total_deadline: Option<Instant>,
+    connect_deadline: Option<Instant>,
 ) -> Result<tokio::net::TcpStream> {
-    let fut = tokio::net::TcpStream::connect((proxy.host(), proxy.port()));
+    let deadline = stage_deadline(
+        total_deadline,
+        opts.timeout,
+        connect_deadline,
+        opts.connect_timeout,
+    );
+    let fut = connect_tcp(proxy.host(), proxy.port());
     let joined = match deadline {
-        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d), fut).await {
+        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut).await
+        {
             Ok(res) => res,
-            Err(_) => return Err(connect_timeout_error(opts)),
+            Err(_) => return Err(deadline_timeout(d)),
         },
         None => fut.await,
     };
     joined.map_err(|e| {
         Error::Proxy(ProxyError::with_source(
-            format!("failed to connect to proxy {}:{}: {e}", proxy.host(), proxy.port()),
+            format!(
+                "failed to connect to proxy {}:{}: {e}",
+                proxy.host(),
+                proxy.port()
+            ),
             e,
         ))
     })
@@ -829,13 +1316,12 @@ async fn connect_tunnel(
     proxy: &ProxyConfig,
     authority: &str,
     opts: &Options,
-    deadline: Option<Instant>,
+    total_deadline: Option<Instant>,
+    connect_deadline: Option<Instant>,
 ) -> Result<(PrefixedStream, ())> {
     use tokio::io::AsyncWriteExt;
 
-    let mut head = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
-    );
+    let mut head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(auth) = proxy.proxy_authorization() {
         if let Ok(value) = auth.to_str() {
             head.push_str(&format!("Proxy-Authorization: {value}\r\n"));
@@ -863,11 +1349,18 @@ async fn connect_tunnel(
         Ok(residual)
     };
 
+    let deadline = stage_deadline(
+        total_deadline,
+        opts.timeout,
+        connect_deadline,
+        opts.connect_timeout,
+    );
     let residual = match deadline {
-        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d), exchange).await
+        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), exchange)
+            .await
         {
             Ok(res) => res.map_err(|e| Error::Proxy(ProxyError::new(e)))?,
-            Err(_) => return Err(connect_timeout_error(opts)),
+            Err(_) => return Err(deadline_timeout(d)),
         },
         None => exchange.await.map_err(|e| Error::Proxy(ProxyError::new(e)))?,
     };
@@ -889,7 +1382,9 @@ async fn read_http_head(
             return Ok((head, residual));
         }
         if buf.len() >= max {
-            return Err(std::io::Error::other("HTTP response header exceeded size limit"));
+            return Err(std::io::Error::other(
+                "HTTP response header exceeded size limit",
+            ));
         }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
@@ -915,14 +1410,15 @@ fn parse_status_code(head: &str) -> Option<u16> {
     parts.next()?.parse().ok()
 }
 
-#[cfg(feature = "proxy")]
-fn host_header_value(host: &str, port: u16) -> String {
+fn host_header_value(host: &str, port: u16, scheme: &str) -> String {
     let bracketed = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
-    if port == 80 || port == 443 {
+    let is_default = (scheme.eq_ignore_ascii_case("http") && port == 80)
+        || (scheme.eq_ignore_ascii_case("https") && port == 443);
+    if is_default {
         bracketed
     } else {
         format!("{bracketed}:{port}")
@@ -938,16 +1434,76 @@ fn authority_with_port(host: &str, port: u16) -> String {
     }
 }
 
-#[cfg(feature = "proxy")]
-fn add_host_header(req: &mut HttpRequest<HyperBody>, host: &str, port: u16) {
-    if let Ok(value) = http::HeaderValue::from_str(&host_header_value(host, port)) {
-        req.headers_mut().insert(http::header::HOST, value);
-    }
-}
-
 fn origin_form_uri(uri: &Uri) -> Option<Uri> {
     uri.path_and_query()
         .and_then(|pq| pq.as_str().parse::<Uri>().ok())
+}
+
+/// Finalize a request right before it is handed to hyper on the manual path:
+/// choose HTTP version, generate `Host` from the URI (never from userinfo or a
+/// caller-supplied authority string), and use origin-form for direct targets.
+fn prepare_request(
+    mut req: HttpRequest<HyperBody>,
+    forward_proxy: bool,
+    use_h2: bool,
+) -> HttpRequest<HyperBody> {
+    if use_h2 {
+        *req.version_mut() = Version::HTTP_2;
+        return req;
+    }
+    *req.version_mut() = Version::HTTP_11;
+    if !req.headers().contains_key(http::header::HOST) {
+        let uri = req.uri();
+        if let (Some(host), Some(scheme)) = (uri.host(), uri.scheme_str()) {
+            let port = uri
+                .port_u16()
+                .unwrap_or(if scheme.eq_ignore_ascii_case("https") {
+                    443
+                } else {
+                    80
+                });
+            if let Ok(value) = HeaderValue::from_str(&host_header_value(host, port, scheme)) {
+                req.headers_mut().insert(http::header::HOST, value);
+            }
+        }
+    }
+    if !forward_proxy {
+        if let Some(origin) = origin_form_uri(req.uri()) {
+            *req.uri_mut() = origin;
+        }
+    }
+    req
+}
+
+/// Defense-in-depth userinfo sanitization for request URIs entering the
+/// transport directly (public builders already apply the same policy).
+fn sanitize_uri_userinfo(uri: &mut Uri, headers: &mut HeaderMap) -> Result<()> {
+    let has_userinfo = uri
+        .authority()
+        .map(|authority| authority.as_str().contains('@'))
+        .unwrap_or(false);
+    if !has_userinfo {
+        return Ok(());
+    }
+    let mut url = url::Url::parse(&uri.to_string()).map_err(|e| {
+        Error::InvalidRequest(crate::core::error::InvalidRequest::with_source(
+            "invalid request URI",
+            e,
+        ))
+    })?;
+    let userinfo = crate::util::uri::extract_userinfo(&mut url)?;
+    if let Some((username, password)) = userinfo {
+        if !headers.contains_key(http::header::AUTHORIZATION) {
+            crate::util::headers::insert_basic_auth(headers, &username, Some(&password))?;
+        }
+    }
+    *uri = url.as_str().parse::<Uri>().map_err(|e| {
+        Error::InvalidRequest(crate::core::error::InvalidRequest::with_source(
+            "failed to rebuild request URI without userinfo",
+            e,
+        ))
+    })?;
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -965,87 +1521,17 @@ fn alpn_protocols(opts: &Options) -> Vec<Vec<u8>> {
     vec![b"http/1.1".to_vec()]
 }
 
-async fn send_on_stream(
-    mut req: HttpRequest<HyperBody>,
-    stream: ManualStream,
-    opts: &Options,
-    total_deadline: Option<Instant>,
-    forward_proxy: bool,
-) -> Result<HttpResponse<hyper::body::Incoming>> {
-    #[cfg(feature = "http2")]
-    let use_h2 = req.version() == Version::HTTP_2
-        || (opts.http_version.allows_http2()
-            && !opts.http_version.is_http2_only()
-            && stream.negotiated_h2());
-    #[cfg(not(feature = "http2"))]
-    let use_h2 = false;
-
-    if use_h2 {
-        *req.version_mut() = Version::HTTP_2;
+#[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+fn tls_classify<E>(error: E, for_proxy: bool) -> Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let prefix = if for_proxy {
+        "TLS handshake via proxy failed"
     } else {
-        *req.version_mut() = Version::HTTP_11;
-        if !forward_proxy {
-            if !req.headers().contains_key(http::header::HOST) {
-                if let Some(authority) = req.uri().authority() {
-                    if let Ok(value) = http::HeaderValue::from_str(authority.as_str()) {
-                        req.headers_mut().insert(http::header::HOST, value);
-                    }
-                }
-            }
-            if let Some(origin) = origin_form_uri(req.uri()) {
-                *req.uri_mut() = origin;
-            }
-        }
-    }
-
-    let exchange = async move {
-        if use_h2 {
-            #[cfg(feature = "http2")]
-            {
-                let (mut sender, conn) = hyper::client::conn::http2::Builder::new(tokio_executor())
-                    .handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| map_manual_exchange_error(e, forward_proxy))
-            }
-            #[cfg(not(feature = "http2"))]
-            {
-                unreachable!()
-            }
-        } else {
-            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-                .handshake(TokioIo::new(stream))
-                .await
-                .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| map_manual_exchange_error(e, forward_proxy))
-        }
+        "TLS handshake failed"
     };
-
-    match total_deadline {
-        Some(deadline) => {
-            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), exchange).await
-            {
-                Ok(result) => result,
-                Err(_) => Err(Error::Timeout(TimeoutError::new(
-                    TimeoutPhase::ResponseHead,
-                    opts.timeout,
-                ))),
-            }
-        }
-        None => exchange.await,
-    }
+    Error::Tls(TlsError::with_source(format!("{prefix}: {error}"), error))
 }
 
 fn map_manual_exchange_error(err: impl std::fmt::Display, forward_proxy: bool) -> Error {
@@ -1450,6 +1936,11 @@ fn build_native_tls_connector(
 ) -> Result<native_tls::TlsConnector> {
     let mut builder = native_tls::TlsConnector::builder();
     builder.danger_accept_invalid_certs(!verify);
+    if !tls.ca_certs_der.is_empty() {
+        // `TlsConfig::add_ca_cert_der` documents that supplied roots replace
+        // the platform trust store for native-tls too.
+        builder.disable_built_in_roots(true);
+    }
     if !alpn.is_empty() {
         let alpn: Vec<&str> = alpn
             .iter()

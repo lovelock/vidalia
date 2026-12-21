@@ -114,6 +114,11 @@ impl<M> Builder<M> {
                 "base URI must include a host",
             )));
         }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Error::Builder(BuilderError::new(
+                "base URI must not contain userinfo; pass credentials via the request URL or auth builder",
+            )));
+        }
         self.config.base_uri = Some(url);
         Ok(self)
     }

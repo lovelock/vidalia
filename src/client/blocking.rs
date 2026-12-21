@@ -341,11 +341,41 @@ impl std::fmt::Display for HttpStatusError {
 
 impl std::error::Error for HttpStatusError {}
 
+#[derive(Clone, Debug)]
+struct SnapshotError {
+    message: String,
+    source: Option<Box<SnapshotError>>,
+}
+
+impl SnapshotError {
+    fn capture(error: &(dyn StdError + 'static)) -> Self {
+        Self {
+            message: error.to_string(),
+            source: error.source().map(|source| Box::new(Self::capture(source))),
+        }
+    }
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl StdError for SnapshotError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.source.as_deref().map(|e| e as &(dyn StdError + 'static))
+    }
+}
+
+#[derive(Clone)]
 struct CachedFailure {
     kind: CachedFailureKind,
     message: String,
+    source: Option<SnapshotError>,
 }
 
+#[derive(Clone, Copy)]
 enum CachedFailureKind {
     Builder,
     InvalidRequest,
@@ -374,31 +404,121 @@ impl CachedFailure {
             Error::Body(_) | Error::Redirect(_) | Error::HttpStatus(_) => CachedFailureKind::Body,
             Error::Other(_) => CachedFailureKind::Other,
         };
-        Self { kind, message: err.to_string() }
+        Self {
+            kind,
+            message: err.to_string(),
+            source: err.source().map(SnapshotError::capture),
+        }
     }
 
     fn to_blocking(&self) -> Error {
         let msg = self.message.clone();
         match self.kind {
-            CachedFailureKind::Builder => Error::Builder(BuilderError::new(msg)),
-            CachedFailureKind::InvalidRequest => Error::InvalidRequest(InvalidRequest::new(msg)),
-            CachedFailureKind::Connect => Error::Connect(ConnectError::new(msg)),
+            CachedFailureKind::Builder => Error::Builder(match &self.source {
+                Some(source) => BuilderError::with_source(msg, source.clone()),
+                None => BuilderError::new(msg),
+            }),
+            CachedFailureKind::InvalidRequest => Error::InvalidRequest(match &self.source {
+                Some(source) => InvalidRequest::with_source(msg, source.clone()),
+                None => InvalidRequest::new(msg),
+            }),
+            CachedFailureKind::Connect => Error::Connect(match &self.source {
+                Some(source) => ConnectError::with_source(msg, source.clone()),
+                None => ConnectError::new(msg),
+            }),
             CachedFailureKind::Timeout { phase, duration } => {
-                Error::Timeout(TimeoutError::new(phase, duration))
+                Error::Timeout(match &self.source {
+                    Some(source) => TimeoutError::with_source(phase, duration, source.clone()),
+                    None => TimeoutError::new(phase, duration),
+                })
             }
-            CachedFailureKind::Tls => Error::Tls(TlsError::new(msg)),
-            CachedFailureKind::Proxy => Error::Proxy(ProxyError::new(msg)),
-            CachedFailureKind::Decode => Error::Decode(DecodeError::new(msg)),
-            CachedFailureKind::Body => Error::Body(BodyError::new(msg)),
-            CachedFailureKind::Other => Error::Other(Box::new(BodyError::new(msg))),
+            CachedFailureKind::Tls => Error::Tls(match &self.source {
+                Some(source) => TlsError::with_source(msg, source.clone()),
+                None => TlsError::new(msg),
+            }),
+            CachedFailureKind::Proxy => Error::Proxy(match &self.source {
+                Some(source) => ProxyError::with_source(msg, source.clone()),
+                None => ProxyError::new(msg),
+            }),
+            CachedFailureKind::Decode => Error::Decode(match &self.source {
+                Some(source) => DecodeError::with_source(msg, source.clone()),
+                None => DecodeError::new(msg),
+            }),
+            CachedFailureKind::Body => Error::Body(match &self.source {
+                Some(source) => BodyError::with_source(msg, source.clone()),
+                None => BodyError::new(msg),
+            }),
+            CachedFailureKind::Other => Error::Other(match &self.source {
+                Some(source) => Box::new(source.clone()),
+                None => Box::new(BodyError::new(msg)),
+            }),
         }
     }
+
+    fn to_core_error(&self) -> crate::core::error::Error {
+        use crate::core::error::Error as CoreError;
+        let msg = self.message.clone();
+        match self.kind {
+            CachedFailureKind::Builder => CoreError::Builder(match &self.source {
+                Some(source) => BuilderError::with_source(msg, source.clone()),
+                None => BuilderError::new(msg),
+            }),
+            CachedFailureKind::InvalidRequest => CoreError::InvalidRequest(match &self.source {
+                Some(source) => InvalidRequest::with_source(msg, source.clone()),
+                None => InvalidRequest::new(msg),
+            }),
+            CachedFailureKind::Connect => CoreError::Connect(match &self.source {
+                Some(source) => ConnectError::with_source(msg, source.clone()),
+                None => ConnectError::new(msg),
+            }),
+            CachedFailureKind::Timeout { phase, duration } => {
+                CoreError::Timeout(match &self.source {
+                    Some(source) => TimeoutError::with_source(phase, duration, source.clone()),
+                    None => TimeoutError::new(phase, duration),
+                })
+            }
+            CachedFailureKind::Tls => CoreError::Tls(match &self.source {
+                Some(source) => TlsError::with_source(msg, source.clone()),
+                None => TlsError::new(msg),
+            }),
+            CachedFailureKind::Proxy => CoreError::Proxy(match &self.source {
+                Some(source) => ProxyError::with_source(msg, source.clone()),
+                None => ProxyError::new(msg),
+            }),
+            CachedFailureKind::Decode => CoreError::Decode(match &self.source {
+                Some(source) => DecodeError::with_source(msg, source.clone()),
+                None => DecodeError::new(msg),
+            }),
+            CachedFailureKind::Body => CoreError::Body(match &self.source {
+                Some(source) => BodyError::with_source(msg, source.clone()),
+                None => BodyError::new(msg),
+            }),
+            CachedFailureKind::Other => CoreError::Other(match &self.source {
+                Some(source) => Box::new(source.clone()),
+                None => Box::new(BodyError::new(msg)),
+            }),
+        }
+    }
+}
+
+fn error_body(failure: &CachedFailure) -> Body {
+    let error = failure.to_core_error();
+    Body::from_stream(futures_util::stream::once(async move { Err(error) }))
 }
 
 struct ResponseBodyState {
     body: Body,
     cached_ok: Option<Bytes>,
     cached_err: Option<CachedFailure>,
+}
+
+fn take_state_body(state: &mut ResponseBodyState) -> Body {
+    if let Some(failure) = &state.cached_err {
+        if state.body.is_empty() {
+            return error_body(failure);
+        }
+    }
+    std::mem::replace(&mut state.body, Body::Empty)
 }
 
 fn map_core_error(err: crate::core::error::Error, runtime: &Arc<BackgroundRuntime>) -> Error {
@@ -728,12 +848,13 @@ impl Response {
     /// Consume the response and return its body.
     pub fn into_body(self) -> Body {
         match Arc::try_unwrap(self.body) {
-            Ok(mutex) => mutex.into_inner().body,
+            Ok(mutex) => {
+                let mut state = mutex.into_inner();
+                take_state_body(&mut state)
+            }
             Err(arc) => {
-                let mut state = arc.try_lock().ok().map(|mut g| {
-                    std::mem::replace(&mut g.body, Body::Empty)
-                });
-                state.take().unwrap_or(Body::Empty)
+                let mut guard = arc.blocking_lock();
+                take_state_body(&mut guard)
             }
         }
     }
@@ -763,7 +884,9 @@ impl Response {
                 }
                 Err(err) => {
                     let blocking = map_core_error(err, &runtime_task);
-                    guard.cached_err = Some(CachedFailure::from_blocking(&blocking));
+                    let failure = CachedFailure::from_blocking(&blocking);
+                    guard.body = error_body(&failure);
+                    guard.cached_err = Some(failure);
                     Err(blocking)
                 }
             }
@@ -803,10 +926,13 @@ impl Response {
     /// client is dropped.
     pub fn into_reader(self) -> SyncBodyReader {
         let body = match Arc::try_unwrap(self.body) {
-            Ok(mutex) => mutex.into_inner().body,
+            Ok(mutex) => {
+                let mut state = mutex.into_inner();
+                take_state_body(&mut state)
+            }
             Err(arc) => {
                 let mut guard = arc.blocking_lock();
-                std::mem::replace(&mut guard.body, Body::Empty)
+                take_state_body(&mut guard)
             }
         };
         SyncBodyReader {

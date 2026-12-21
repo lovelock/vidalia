@@ -37,20 +37,20 @@ impl Middleware for HttpErrors {
         let uri = req.uri().clone();
         let enabled = opts.http_errors;
         let mut resp = next.run(req, opts).await?;
+        let effective = resp
+            .extensions()
+            .get::<FinalRequestInfo>()
+            .map(|info| (info.method.clone(), info.uri.clone()))
+            .unwrap_or((method, uri));
+        // Never leave this internal middleware extension on a response.
+        resp.extensions_mut().remove::<FinalRequestInfo>();
         if !enabled {
             return Ok(resp);
         }
         let status = resp.status();
         if status.is_client_error() || status.is_server_error() {
-            let effective = resp
-                .extensions()
-                .get::<FinalRequestInfo>()
-                .map(|info| (info.method.clone(), info.uri.clone()))
-                .unwrap_or((method, uri));
-            resp.extensions_mut().remove::<FinalRequestInfo>();
             return Err(HttpStatusError::new(resp, effective.0, effective.1).into());
         }
-        resp.extensions_mut().remove::<FinalRequestInfo>();
         Ok(resp)
     }
 }

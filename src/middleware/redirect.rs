@@ -16,6 +16,8 @@ use crate::core::request::Request;
 use crate::core::response::Response;
 use crate::core::stack::{Middleware, Next};
 use crate::middleware::http_errors::FinalRequestInfo;
+use crate::util::headers::insert_basic_auth;
+use crate::util::uri::extract_userinfo;
 
 /// One followed redirect hop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,7 +115,11 @@ fn invalid_location(max_hops: usize, location: Option<String>) -> crate::core::e
     TooManyRedirects::with_reason(max_hops, RedirectErrorReason::InvalidLocation, location).into()
 }
 
-fn resolve_location(current: &Uri, location: &str, max_hops: usize) -> Result<Url> {
+fn resolve_location(
+    current: &Uri,
+    location: &str,
+    max_hops: usize,
+) -> Result<(Url, Option<(String, String)>)> {
     let base = Url::parse(&current.to_string()).map_err(|_| {
         invalid_location(max_hops, Some(location.to_string()))
     })?;
@@ -124,7 +130,12 @@ fn resolve_location(current: &Uri, location: &str, max_hops: usize) -> Result<Ur
         return Err(invalid_location(max_hops, Some(location.to_string())));
     }
     next.set_fragment(None);
-    Ok(next)
+    // Userinfo in Location must never leak into the next request-target or
+    // Host header. Strip it and hand it to the request headers as Basic auth
+    // (same policy as credentials in the initial request URL).
+    let userinfo = extract_userinfo(&mut next)
+        .map_err(|_| invalid_location(max_hops, Some(location.to_string())))?;
+    Ok((next, userinfo))
 }
 
 fn same_origin(a: &Url, b: &Url) -> bool {
@@ -217,10 +228,12 @@ impl Middleware for Redirect {
 
             let Some(location) = location else {
                 let mut resp = resp;
-                resp.extensions_mut().insert(FinalRequestInfo {
-                    method: method.clone(),
-                    uri: uri.clone(),
-                });
+                if opts.http_errors {
+                    resp.extensions_mut().insert(FinalRequestInfo {
+                        method: method.clone(),
+                        uri: uri.clone(),
+                    });
+                }
                 if !hops.is_empty() {
                     resp.extensions_mut()
                         .insert(RedirectHistory::new(hops, Some(uri)));
@@ -232,7 +245,7 @@ impl Middleware for Redirect {
                 return Err(TooManyRedirects::new(max_hops).into());
             }
 
-            let next_url = resolve_location(&uri, &location, max_hops)?;
+            let (next_url, next_userinfo) = resolve_location(&uri, &location, max_hops)?;
             let current_url = current_url.map_err(|_| {
                 invalid_location(max_hops, Some(location.clone()))
             })?;
@@ -274,6 +287,9 @@ impl Middleware for Redirect {
             let mut next_headers = headers;
             if !same_origin(&current_url, &next_url) {
                 strip_host_headers(&mut next_headers);
+            }
+            if let Some((username, password)) = next_userinfo {
+                insert_basic_auth(&mut next_headers, &username, Some(&password))?;
             }
 
             let next_body = if drop_body {
