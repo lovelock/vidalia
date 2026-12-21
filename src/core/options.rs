@@ -629,10 +629,12 @@ impl RetryPolicy {
         self
     }
 
+    #[cfg_attr(not(feature = "retry"), allow(dead_code))]
     pub(crate) fn should_retry_status(&self, status: StatusCode) -> bool {
         self.retry_statuses.contains(&status)
     }
 
+    #[cfg_attr(not(feature = "retry"), allow(dead_code))]
     pub(crate) fn should_retry_error(&self, err: &Error) -> bool {
         match &self.retry_errors {
             Some(predicate) => predicate(err),
@@ -640,11 +642,13 @@ impl RetryPolicy {
         }
     }
 
+    #[cfg_attr(not(feature = "retry"), allow(dead_code))]
     pub(crate) fn allows_method(&self, method: &Method) -> bool {
         self.retry_non_idempotent || is_idempotent_method(method)
     }
 
     /// Delay before retry number `retry_index` (1-based).
+    #[cfg_attr(not(feature = "retry"), allow(dead_code))]
     pub(crate) fn backoff_delay(&self, retry_index: usize) -> Duration {
         if retry_index <= 1 {
             return self.apply_cap(self.apply_jitter(self.base_delay));
@@ -688,6 +692,7 @@ impl RetryPolicy {
         Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
     }
 
+    #[cfg_attr(not(feature = "retry"), allow(dead_code))]
     pub(crate) fn delay_from_retry_after(&self, headers: &HeaderMap) -> Option<Duration> {
         if !self.honor_retry_after {
             return None;
@@ -959,7 +964,7 @@ impl fmt::Debug for Options {
 }
 
 /// Internal helper for creating accept-encoding values.
-#[allow(clippy::vec_init_then_push)]
+#[allow(clippy::vec_init_then_push, unused_mut)]
 pub(crate) fn accept_encoding_header() -> Option<HeaderValue> {
     let mut encodings: Vec<&'static str> = Vec::new();
     #[cfg(feature = "gzip")]

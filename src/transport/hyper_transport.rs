@@ -15,6 +15,12 @@ use futures_util::{StreamExt, TryStreamExt};
 use http::{Method, Request as HttpRequest, Response as HttpResponse, StatusCode, Uri, Version};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
+#[cfg(feature = "proxy")]
+use hyper_util::client::legacy::connect::proxy::Tunnel;
+#[cfg(feature = "proxy")]
+use hyper_util::rt::TokioIo;
+#[cfg(feature = "proxy")]
+use tokio::net::TcpStream;
 
 use crate::core::body::Body;
 use crate::core::error::{
@@ -132,10 +138,28 @@ impl HyperHandler {
     }
 
     async fn execute(&self, req: Request, opts: Options) -> Result<Response> {
+        #[cfg(not(feature = "proxy"))]
         if opts.proxy.is_some() {
             return Err(Error::Proxy(ProxyError::new(
-                "HTTP proxy transport is not implemented in this build (feature `proxy` is incomplete)",
+                "HTTP proxy support requires the `proxy` feature",
             )));
+        }
+
+        #[cfg(feature = "proxy")]
+        if opts.proxy.is_some() {
+            match req.uri().scheme_str() {
+                Some("http") | Some("https") => {}
+                Some(other) => {
+                    return Err(Error::Proxy(ProxyError::new(format!(
+                        "unsupported proxy target scheme {other:?}; expected http or https"
+                    ))));
+                }
+                None => {
+                    return Err(Error::Proxy(ProxyError::new(
+                        "proxy requests require an absolute http(s) URI",
+                    )));
+                }
+            }
         }
 
         let start = Instant::now();
@@ -168,19 +192,6 @@ impl HyperHandler {
             body
         };
 
-        let key = PoolKey {
-            proxy: opts.proxy.clone(),
-            verify_tls: opts.verify_tls,
-            http_version: opts.http_version,
-        };
-        let client = match self.client_for(&key) {
-            Ok(c) => c,
-            Err(e) => {
-                ctx.finalize(Some(e.to_string()));
-                return Err(e);
-            }
-        };
-
         let version = if opts.http_version.request_version() == Version::HTTP_2 {
             #[cfg(feature = "http2")]
             {
@@ -196,36 +207,28 @@ impl HyperHandler {
 
         let mut http_req = HttpRequest::new(HyperBody { inner: body });
         *http_req.method_mut() = method;
-        *http_req.uri_mut() = uri;
+        *http_req.uri_mut() = uri.clone();
         *http_req.headers_mut() = headers;
         *http_req.version_mut() = version;
 
         let total_deadline = opts.timeout.map(|d| start + d);
         let connect_deadline = opts.connect_timeout.map(|d| start + d);
-        // The first deadline to expire wins: connect timeout while establishing
-        // the connection, otherwise the total timeout awaiting response headers.
-        let first_deadline = match (connect_deadline, total_deadline) {
-            (Some(c), Some(t)) if c <= t => Some((c, TimeoutPhase::Connect, opts.connect_timeout)),
-            (Some(_), Some(t)) => Some((t, TimeoutPhase::ResponseHead, opts.timeout)),
-            (Some(c), None) => Some((c, TimeoutPhase::Connect, opts.connect_timeout)),
-            (None, Some(t)) => Some((t, TimeoutPhase::ResponseHead, opts.timeout)),
-            (None, None) => None,
+
+        #[cfg(feature = "proxy")]
+        let result = if let Some(proxy) = opts
+            .proxy
+            .as_ref()
+            .filter(|_| uri.scheme_str() == Some("http"))
+        {
+            send_forward_proxy(proxy, http_req, &opts, total_deadline, connect_deadline).await
+        } else {
+            self.send_via_client(http_req, &opts, total_deadline, connect_deadline)
+                .await
         };
-        let result: std::result::Result<HttpResponse<hyper::body::Incoming>, Error> =
-            match first_deadline {
-                Some((deadline, phase, duration)) => {
-                    match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
-                        client.request(http_req),
-                    )
-                    .await
-                    {
-                        Ok(res) => res.map_err(map_legacy_error),
-                        Err(_) => Err(Error::Timeout(TimeoutError::new(phase, duration))),
-                    }
-                }
-                None => client.request(http_req).await.map_err(map_legacy_error),
-            };
+        #[cfg(not(feature = "proxy"))]
+        let result = self
+            .send_via_client(http_req, &opts, total_deadline, connect_deadline)
+            .await;
 
         let incoming = match result {
             Ok(resp) => resp,
@@ -237,7 +240,6 @@ impl HyperHandler {
 
         let (parts, incoming_body) = incoming.into_parts();
         ctx.on_headers(parts.status, parts.version);
-
         let raw_stream = incoming_body
             .into_data_stream()
             .map_err(|e| Error::Body(BodyError::with_source(format!("response body error: {e}"), e)));
@@ -254,6 +256,50 @@ impl HyperHandler {
             parts.extensions,
             parts.version,
         ))
+    }
+
+    async fn send_via_client(
+        &self,
+        http_req: HttpRequest<HyperBody>,
+        opts: &Options,
+        total_deadline: Option<Instant>,
+        connect_deadline: Option<Instant>,
+    ) -> Result<HttpResponse<hyper::body::Incoming>> {
+        let key = PoolKey {
+            proxy: opts.proxy.clone(),
+            verify_tls: opts.verify_tls,
+            http_version: opts.http_version,
+        };
+        let client = self.client_for(&key)?;
+
+        // The first deadline to expire wins: connect timeout while establishing
+        // the connection (including a proxy CONNECT tunnel), otherwise the total
+        // timeout awaiting response headers.
+        let first_deadline = match (connect_deadline, total_deadline) {
+            (Some(c), Some(t)) if c <= t => Some((c, TimeoutPhase::Connect, opts.connect_timeout)),
+            (Some(_), Some(t)) => Some((t, TimeoutPhase::ResponseHead, opts.timeout)),
+            (Some(c), None) => Some((c, TimeoutPhase::Connect, opts.connect_timeout)),
+            (None, Some(t)) => Some((t, TimeoutPhase::ResponseHead, opts.timeout)),
+            (None, None) => None,
+        };
+        let proxied = opts.proxy.is_some();
+        match first_deadline {
+            Some((deadline, phase, duration)) => {
+                match tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    client.request(http_req),
+                )
+                .await
+                {
+                    Ok(res) => res.map_err(|err| map_legacy_error(err, proxied)),
+                    Err(_) => Err(Error::Timeout(TimeoutError::new(phase, duration))),
+                }
+            }
+            None => client
+                .request(http_req)
+                .await
+                .map_err(|err| map_legacy_error(err, proxied)),
+        }
     }
 }
 
@@ -283,17 +329,144 @@ fn header_content_length(headers: &http::HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn map_legacy_error(err: LegacyError) -> Error {
+fn map_legacy_error(err: LegacyError, proxied: bool) -> Error {
     if err.is_connect() {
-        Error::Connect(ConnectError::with_source(
+        if proxied {
+            if source_chain_has_tunnel_error(&err) {
+                return Error::Proxy(ProxyError::with_source(
+                    format!("proxy CONNECT failed: {err}"),
+                    err,
+                ));
+            }
+            return Error::Tls(crate::core::error::TlsError::with_source(
+                format!("TLS connection via proxy failed: {err}"),
+                err,
+            ));
+        }
+        return Error::Connect(ConnectError::with_source(
             format!("connection failed: {err}"),
             err,
-        ))
-    } else {
-        Error::Body(BodyError::with_source(
-            format!("transport error: {err}"),
-            err,
-        ))
+        ));
+    }
+    Error::Body(BodyError::with_source(
+        format!("transport error: {err}"),
+        err,
+    ))
+}
+
+fn source_chain_has_tunnel_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if source.to_string().starts_with("tunnel error:") {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+/// Send an HTTP (plaintext) request through an HTTP forward proxy using
+/// absolute-form request targets and proxy authentication when configured.
+#[cfg(feature = "proxy")]
+async fn send_forward_proxy(
+    proxy: &ProxyConfig,
+    mut req: HttpRequest<HyperBody>,
+    opts: &Options,
+    total_deadline: Option<Instant>,
+    connect_deadline: Option<Instant>,
+) -> Result<HttpResponse<hyper::body::Incoming>> {
+    if let Some(auth) = proxy.proxy_authorization() {
+        if !req.headers().contains_key(http::header::PROXY_AUTHORIZATION) {
+            req.headers_mut()
+                .insert(http::header::PROXY_AUTHORIZATION, auth);
+        }
+    }
+    if !req.headers().contains_key(http::header::HOST) {
+        if let Some(authority) = req.uri().authority() {
+            if let Ok(value) = http::HeaderValue::from_str(authority.as_str()) {
+                req.headers_mut().insert(http::header::HOST, value);
+            }
+        }
+    }
+    *req.version_mut() = Version::HTTP_11;
+
+    // Establish the TCP connection to the proxy within the connect budget
+    // (the total timeout still applies if it expires first).
+    let first_connect_deadline = match (connect_deadline, total_deadline) {
+        (Some(c), Some(t)) if t < c => Some((t, TimeoutPhase::ResponseHead, opts.timeout)),
+        (Some(c), _) => Some((c, TimeoutPhase::Connect, opts.connect_timeout)),
+        (None, Some(t)) => Some((t, TimeoutPhase::ResponseHead, opts.timeout)),
+        (None, None) => None,
+    };
+    let proxy_addr = (proxy.host(), proxy.port());
+    let connect_fut = TcpStream::connect(proxy_addr);
+    let tcp = match first_connect_deadline {
+        Some((deadline, phase, duration)) => {
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                connect_fut,
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    return Err(Error::Proxy(ProxyError::with_source(
+                        format!(
+                            "failed to connect to proxy {}:{}: {err}",
+                            proxy.host(),
+                            proxy.port()
+                        ),
+                        err,
+                    )));
+                }
+                Err(_) => return Err(Error::Timeout(TimeoutError::new(phase, duration))),
+            }
+        }
+        None => connect_fut.await.map_err(|err| {
+            Error::Proxy(ProxyError::with_source(
+                format!(
+                    "failed to connect to proxy {}:{}: {err}",
+                    proxy.host(),
+                    proxy.port()
+                ),
+                err,
+            ))
+        })?,
+    };
+
+    let exchange = async move {
+        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|err| {
+                Error::Proxy(ProxyError::with_source(
+                    format!("proxy HTTP handshake failed: {err}"),
+                    err,
+                ))
+            })?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await.map_err(|err| {
+            Error::Proxy(ProxyError::with_source(
+                format!("proxy request failed: {err}"),
+                err,
+            ))
+        })
+    };
+
+    match total_deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), exchange).await
+            {
+                Ok(result) => result,
+                Err(_) => Err(Error::Timeout(TimeoutError::new(
+                    TimeoutPhase::ResponseHead,
+                    opts.timeout,
+                ))),
+            }
+        }
+        None => exchange.await,
     }
 }
 
@@ -462,52 +635,155 @@ fn build_client(key: &PoolKey) -> Result<Arc<dyn HyperClient>> {
     let h2_requested = key.http_version.is_http2_only();
     let prefer_h2 = key.http_version.allows_http2();
 
+    #[cfg(feature = "proxy")]
+    if let Some(proxy) = key.proxy.as_ref() {
+        #[cfg(feature = "rustls-tls")]
+        {
+            return build_rustls_proxy_client(proxy, key.verify_tls, h2_requested, prefer_h2);
+        }
+        #[cfg(all(not(feature = "rustls-tls"), feature = "native-tls"))]
+        {
+            let _ = prefer_h2;
+            return build_native_proxy_client(proxy, key.verify_tls, h2_requested);
+        }
+        #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
+        {
+            let _ = (h2_requested, prefer_h2, proxy);
+            return Err(Error::Proxy(ProxyError::new(
+                "HTTPS proxy CONNECT requires the `rustls-tls` or `native-tls` feature",
+            )));
+        }
+    }
+
     #[cfg(feature = "rustls-tls")]
     {
         let connector = build_rustls_connector(key.verify_tls, h2_requested, prefer_h2)?;
-        #[allow(unused_mut)]
-        let mut builder = hyper_util::client::legacy::Client::builder(tokio_executor());
-        #[cfg(feature = "http2")]
-        {
-            builder.http2_only(h2_requested);
-        }
-        let client = builder.build::<_, HyperBody>(connector);
-        return Ok(Arc::new(WrappedClient { client }));
+        return Ok(make_legacy_client(connector, h2_requested));
     }
 
     #[cfg(all(not(feature = "rustls-tls"), feature = "native-tls"))]
     {
-        let _ = (h2_requested, prefer_h2);
+        let _ = prefer_h2;
         let connector = build_native_tls_connector(key.verify_tls)?;
-        #[allow(unused_mut)]
-        let mut builder = hyper_util::client::legacy::Client::builder(tokio_executor());
-        #[cfg(feature = "http2")]
-        {
-            builder.http2_only(h2_requested);
-        }
-        let client = builder.build::<_, HyperBody>(connector);
-        return Ok(Arc::new(WrappedClient { client }));
+        return Ok(make_legacy_client(connector, h2_requested));
     }
 
     #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
     {
         let _ = (h2_requested, prefer_h2);
         let connector = hyper_util::client::legacy::connect::HttpConnector::new();
-        #[allow(unused_mut)]
-        let mut builder = hyper_util::client::legacy::Client::builder(tokio_executor());
-        #[cfg(feature = "http2")]
-        {
-            builder.http2_only(h2_requested);
-        }
-        let client = builder.build::<_, HyperBody>(connector);
-        return Ok(Arc::new(WrappedClient { client }));
+        return Ok(make_legacy_client(connector, h2_requested));
     }
 
     unreachable!("at least one transport configuration is compiled")
 }
 
+fn make_legacy_client<C>(connector: C, h2_only: bool) -> Arc<dyn HyperClient>
+where
+    C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+{
+    #[allow(unused_mut)]
+    let mut builder = hyper_util::client::legacy::Client::builder(tokio_executor());
+    #[cfg(feature = "http2")]
+    {
+        builder.http2_only(h2_only);
+    }
+    #[cfg(not(feature = "http2"))]
+    {
+        let _ = h2_only;
+    }
+    let client = builder.build::<_, HyperBody>(connector);
+    Arc::new(WrappedClient { client })
+}
+
+#[cfg(feature = "proxy")]
+#[allow(dead_code)]
+fn build_proxy_tunnel(
+    proxy: &ProxyConfig,
+) -> Result<Tunnel<hyper_util::client::legacy::connect::HttpConnector>> {
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.enforce_http(false);
+    let mut tunnel = Tunnel::new(proxy.proxy_uri()?, http);
+    if let Some(auth) = proxy.proxy_authorization() {
+        tunnel = tunnel.with_auth(auth);
+    }
+    Ok(tunnel)
+}
+
+#[cfg(all(feature = "proxy", feature = "rustls-tls"))]
+#[allow(deprecated)]
+fn build_rustls_proxy_client(
+    proxy: &ProxyConfig,
+    verify: bool,
+    h2_only: bool,
+    prefer_h2: bool,
+) -> Result<Arc<dyn HyperClient>> {
+    let tunnel = build_proxy_tunnel(proxy)?;
+    let builder = build_rustls_builder(verify)?.https_only();
+    #[cfg(feature = "http2")]
+    {
+        if h2_only {
+            let connector = builder.enable_http2().wrap_connector(tunnel);
+            return Ok(make_legacy_client(connector, h2_only));
+        }
+        if prefer_h2 {
+            let connector = builder.enable_http1().enable_http2().wrap_connector(tunnel);
+            return Ok(make_legacy_client(connector, h2_only));
+        }
+    }
+    let _ = (h2_only, prefer_h2);
+    let connector = builder.enable_http1().wrap_connector(tunnel);
+    Ok(make_legacy_client(connector, h2_only))
+}
+
+#[cfg(all(
+    feature = "proxy",
+    not(feature = "rustls-tls"),
+    feature = "native-tls"
+))]
+fn build_native_proxy_client(
+    proxy: &ProxyConfig,
+    verify: bool,
+    h2_only: bool,
+) -> Result<Arc<dyn HyperClient>> {
+    let tunnel = build_proxy_tunnel(proxy)?;
+    let tls = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(!verify)
+        .build()
+        .map_err(|e| Error::Tls(crate::core::error::TlsError::with_source("native-tls error", e)))?;
+    let mut connector = hyper_tls::HttpsConnector::from((tunnel, tls.into()));
+    connector.https_only(true);
+    Ok(make_legacy_client(connector, h2_only))
+}
+
 fn tokio_executor() -> hyper_util::rt::TokioExecutor {
     hyper_util::rt::TokioExecutor::new()
+}
+
+#[cfg(feature = "rustls-tls")]
+#[allow(deprecated)]
+fn build_rustls_builder(
+    verify: bool,
+) -> Result<hyper_rustls::HttpsConnectorBuilder<hyper_rustls::builderstates::WantsSchemes>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let builder = hyper_rustls::HttpsConnectorBuilder::new();
+    if verify {
+        Ok(builder.with_webpki_roots())
+    } else {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| {
+                Error::Tls(crate::core::error::TlsError::with_source(
+                    "TLS config error",
+                    e,
+                ))
+            })?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_no_client_auth();
+        Ok(builder.with_tls_config(config))
+    }
 }
 
 #[cfg(feature = "rustls-tls")]
@@ -517,21 +793,7 @@ fn build_rustls_connector(
     h2_only: bool,
     prefer_h2: bool,
 ) -> Result<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let builder = hyper_rustls::HttpsConnectorBuilder::new();
-    let builder = if verify {
-        builder.with_webpki_roots()
-    } else {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Error::Tls(crate::core::error::TlsError::with_source("TLS config error", e)))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-            .with_no_client_auth();
-        builder.with_tls_config(config)
-    };
-    let builder = builder.https_or_http();
+    let builder = build_rustls_builder(verify)?.https_or_http();
     #[cfg(feature = "http2")]
     {
         if h2_only {
