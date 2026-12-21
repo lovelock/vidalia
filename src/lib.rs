@@ -1,0 +1,71 @@
+//! Vidalia is a middleware-first HTTP client for Rust with a blocking default
+//! facade and an async core.
+//!
+//! The crate is built around a small onion pipeline: every request passes
+//! through configurable middleware layers before reaching a pluggable
+//! transport handler. The blocking `Client` is the default API; the async
+//! `AsyncClient` exposes the same pipeline for `tokio` users.
+//!
+//! ```no_run
+//! use vidalia::Client;
+//!
+//! # fn main() -> Result<(), vidalia::Error> {
+//! let client = Client::new();
+//! let response = client.get("https://example.com").send()?;
+//! println!("{}", response.status());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See `DESIGN.md` for architecture details and feature flags.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![allow(clippy::result_large_err)]
+
+pub mod core;
+pub mod middleware;
+pub mod util;
+
+pub mod client;
+pub mod transport;
+
+#[cfg(feature = "multipart")]
+pub mod multipart;
+
+pub use core::body::{Body, BoxBody, BoxStream};
+pub use core::options::{
+    is_idempotent_method, Direction, HttpVersionPreference, IntoStatusCode, Options, Progress,
+    ProgressDirection, ProxyConfig, RedirectPolicy, RetryPolicy, Sink, TransferStats,
+};
+pub use core::request::Request;
+pub use util::QueryPairs;
+
+pub use client::AsyncClient;
+pub use client::AsyncRequestBuilder;
+
+#[cfg(feature = "blocking")]
+pub use client::blocking::{
+    Client, ClientBuilder, Error, HttpStatusError, RequestBuilder, Response, SyncBodyReader,
+    TooManyRedirects,
+};
+
+#[cfg(feature = "blocking")]
+pub use core::error::{
+    BodyError, BoxError, BuilderError, ConnectError, DecodeError, InvalidRequest, ProxyError,
+    RedirectErrorReason, TimeoutError, TimeoutPhase, TlsError,
+};
+
+#[cfg(feature = "blocking")]
+pub use core::error::Result;
+
+/// Async response alias for the blocking `Response` type.
+pub type AsyncResponse = core::Response;
+
+/// Async error alias for the blocking `Error` type.
+pub type AsyncError = core::error::Error;
+
+pub use client::config::AsyncClientBuilder;
+
+#[cfg(feature = "mock")]
+pub use transport::{MockHandler, RecordedRequest};

@@ -1,0 +1,113 @@
+[package]
+name = "vidalia"
+version = "0.1.0"
+edition = "2021"
+description = "Onion-middleware-first HTTP client with a blocking default facade and an async core"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "vidalia"
+path = "src/lib.rs"
+
+[features]
+default = [
+    "blocking",
+    "hyper",
+    "rustls-tls",
+    "http2",
+    "redirect",
+    "retry",
+    "cookies",
+    "decompress",
+    "json",
+]
+full = [
+    "blocking",
+    "hyper",
+    "mock",
+    "rustls-tls",
+    "http2",
+    "proxy",
+    "json",
+    "multipart",
+    "redirect",
+    "retry",
+    "cookies",
+    "decompress",
+    "history",
+]
+
+# Facade / transport
+blocking = []
+hyper = [
+    "dep:hyper",
+    "dep:hyper-util",
+    "hyper/client",
+    "hyper/http1",
+    "hyper-util/client-legacy",
+    "hyper-util/http1",
+    "hyper-util/tokio",
+]
+mock = []
+rustls-tls = [
+    "hyper",
+    "dep:hyper-rustls",
+    "dep:rustls",
+    "hyper-rustls/http1",
+    "hyper-rustls/ring",
+    "hyper-rustls/webpki-roots",
+    "hyper-rustls/tls12",
+]
+native-tls = ["hyper", "dep:hyper-tls", "dep:native-tls"]
+http2 = [
+    "hyper",
+    "hyper/http2",
+    "hyper-util/http2",
+    "hyper-rustls?/http2",
+    "hyper-tls?/alpn",
+]
+proxy = ["hyper"]
+
+# Convenience features / middleware
+json = ["dep:serde", "dep:serde_json"]
+multipart = ["dep:serde"]
+redirect = []
+retry = []
+cookies = ["dep:cookie"]
+decompress = ["gzip", "deflate", "brotli", "zstd"]
+gzip = ["dep:async-compression", "async-compression/gzip", "async-compression/tokio"]
+deflate = ["dep:async-compression", "async-compression/deflate", "async-compression/tokio"]
+brotli = ["dep:async-compression", "async-compression/brotli", "async-compression/tokio"]
+zstd = ["dep:async-compression", "async-compression/zstd", "async-compression/tokio"]
+history = []
+
+[dependencies]
+bytes = "1.12"
+http = "1.6"
+http-body = "1.1"
+http-body-util = "0.1"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+async-trait = "0.1"
+url = "2.5"
+tokio = { version = "1.55", features = ["rt", "time", "net", "io-util", "sync", "fs"] }
+pin-project-lite = "0.2"
+thiserror = "2"
+base64 = "0.22"
+httpdate = "1"
+form_urlencoded = "1.2"
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
+cookie = { version = "0.18.4", optional = true, default-features = false }
+async-compression = { version = "0.4.54", optional = true, default-features = false }
+hyper = { version = "1.13", optional = true, default-features = false }
+hyper-util = { version = "0.1.22", optional = true, default-features = false }
+hyper-rustls = { version = "0.27.11", optional = true, default-features = false }
+hyper-tls = { version = "0.6.0", optional = true, default-features = false }
+rustls = { version = "0.23.49", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+native-tls = { version = "0.2.18", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+hyper = { version = "1.13", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["server", "tokio", "http1", "http2"] }
