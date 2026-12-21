@@ -477,6 +477,7 @@ fn build_client(key: &PoolKey) -> Result<Arc<dyn HyperClient>> {
 
     #[cfg(all(not(feature = "rustls-tls"), feature = "native-tls"))]
     {
+        let _ = (h2_requested, prefer_h2);
         let connector = build_native_tls_connector(key.verify_tls)?;
         #[allow(unused_mut)]
         let mut builder = hyper_util::client::legacy::Client::builder(tokio_executor());
