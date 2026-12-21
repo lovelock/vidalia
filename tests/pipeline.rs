@@ -1,15 +1,108 @@
-#![cfg(all(feature = "mock", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "retry")]
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::{header, HeaderValue, Method, StatusCode};
+use futures_util::future::BoxFuture;
 use vidalia::core::Response;
-use vidalia::middleware::{Next, Request};
-use vidalia::{
-    AsyncClient, Body, Client, MockHandler, Options, RedirectPolicy, Sink,
-};
+use vidalia::middleware::{async_trait, Handler, Next, Request};
+use vidalia::{AsyncClient, Body, Client, Options, RedirectPolicy, Sink};
+
+type HandlerResult = vidalia::Result<Response>;
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: Method,
+    uri: http::Uri,
+    headers: http::HeaderMap,
+    body: Option<bytes::Bytes>,
+}
+
+#[derive(Clone)]
+struct MockHandler {
+    responder: Arc<
+        dyn Fn(Request, Options) -> BoxFuture<'static, HandlerResult> + Send + Sync,
+    >,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+}
+
+impl MockHandler {
+    fn handler<F, Fut>(f: F) -> Self
+    where
+        F: Fn(Request, Options) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = HandlerResult> + Send + 'static,
+    {
+        Self {
+            responder: Arc::new(move |req, opts| Box::pin(f(req, opts))),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn ok(body: impl Into<Body>) -> Self {
+        let body: Bytes = match body.into() {
+            Body::Empty => Bytes::new(),
+            Body::Bytes(bytes) => bytes,
+            Body::Stream(_) => panic!("MockHandler::ok requires a replayable body"),
+        };
+        Self::handler(move |_, _| {
+            let body = body.clone();
+            async move {
+                let mut resp = Response::new(StatusCode::OK, body);
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                Ok(resp)
+            }
+        })
+    }
+
+    fn new(response: Response) -> Self {
+        let body: Bytes = match response.body().try_clone().expect("replayable body") {
+            Body::Empty => Bytes::new(),
+            Body::Bytes(body) => body,
+            Body::Stream(_) => unreachable!("try_clone never returns Stream"),
+        };
+        let (status, headers, extensions, version) = (
+            response.status(),
+            response.headers().clone(),
+            response.extensions().clone(),
+            response.version(),
+        );
+        Self::handler(move |_, _| {
+            let body = body.clone();
+            let headers = headers.clone();
+            let extensions = extensions.clone();
+            async move {
+                Ok(Response::from_parts(status, headers, Body::Bytes(body), extensions, version))
+            }
+        })
+    }
+
+    fn record_requests(&self) -> Arc<Mutex<Vec<RecordedRequest>>> {
+        self.requests.clone()
+    }
+}
+
+#[async_trait]
+impl Handler for MockHandler {
+    async fn handle(&self, req: Request, opts: Options) -> HandlerResult {
+        self.requests.lock().unwrap().push(RecordedRequest {
+            method: req.method().clone(),
+            uri: req.uri().clone(),
+            headers: req.headers().clone(),
+            body: match req.body() {
+                Body::Empty => Some(bytes::Bytes::new()),
+                Body::Bytes(b) => Some(b.clone()),
+                Body::Stream(_) => None,
+            },
+        });
+        (self.responder)(req, opts).await
+    }
+}
 #[cfg(feature = "retry")]
 use vidalia::RetryPolicy;
 

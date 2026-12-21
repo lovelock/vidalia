@@ -1,7 +1,12 @@
 //! Redirect following middleware.
 
 use async_trait::async_trait;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION, TRANSFER_ENCODING};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, LOCATION, TRANSFER_ENCODING,
+};
 use http::{HeaderMap, HeaderName, Method, StatusCode, Uri};
 use url::Url;
 
@@ -10,6 +15,7 @@ use crate::core::options::Options;
 use crate::core::request::Request;
 use crate::core::response::Response;
 use crate::core::stack::{Middleware, Next};
+use crate::middleware::http_errors::FinalRequestInfo;
 
 /// One followed redirect hop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,12 +144,41 @@ fn strip_host_headers(headers: &mut HeaderMap) {
     headers.remove(AUTHORIZATION);
     headers.remove(COOKIE);
     headers.remove(HeaderName::from_static("proxy-authorization"));
+    // `Host` is generated from the new URI by the transport.
+    headers.remove(HOST);
 }
 
 fn strip_body_headers(headers: &mut HeaderMap) {
     headers.remove(CONTENT_LENGTH);
     headers.remove(CONTENT_TYPE);
     headers.remove(TRANSFER_ENCODING);
+}
+
+/// Upper bound of bytes read (and then discarded) from a redirect response
+/// body before opening the next hop. Deleting the body after this point drops
+/// the underlying stream/connection instead of buffering without bound.
+const MAX_REDIRECT_DRAIN_BYTES: usize = 64 * 1024;
+/// Redirect responses are discarded with a short bounded wait so a stalled
+/// redirect body cannot hang the redirect chain.
+const REDIRECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn drain_redirect_body(body: crate::core::body::Body) {
+    let drain = async move {
+        let mut stream = body.into_stream();
+        let mut read = 0usize;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    read = read.saturating_add(chunk.len());
+                    if read >= MAX_REDIRECT_DRAIN_BYTES {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(REDIRECT_DRAIN_TIMEOUT, drain).await;
 }
 
 #[async_trait]
@@ -182,6 +217,10 @@ impl Middleware for Redirect {
 
             let Some(location) = location else {
                 let mut resp = resp;
+                resp.extensions_mut().insert(FinalRequestInfo {
+                    method: method.clone(),
+                    uri: uri.clone(),
+                });
                 if !hops.is_empty() {
                     resp.extensions_mut()
                         .insert(RedirectHistory::new(hops, Some(uri)));
@@ -211,9 +250,11 @@ impl Middleware for Redirect {
             }
 
             let status = resp.status();
-            // Drain the redirect response before opening the next attempt so
-            // its connection can be reused.
-            let _ = resp.into_body().collect().await;
+            // Bounded drain: read at most 64 KiB (or until a short timeout) so
+            // a huge or stalled redirect body cannot buffer indefinitely or
+            // block the next hop. Dropping the stream closes the connection
+            // when the body is larger than the bound.
+            drain_redirect_body(resp.into_body()).await;
 
             let (next_method, drop_body) = match status {
                 StatusCode::SEE_OTHER => {

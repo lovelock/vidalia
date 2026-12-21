@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use http::header::AUTHORIZATION;
 use http::{Extensions, HeaderMap, HeaderValue, Method, Uri};
 
 use crate::client::config::BuilderConfig;
@@ -193,13 +194,18 @@ impl RequestSpec {
         if let Some(err) = self.pending_error {
             return Err(err);
         }
-        let mut url = resolve_uri(config.base_uri.as_ref(), &self.uri)?;
+        let (mut url, userinfo) = resolve_uri(config.base_uri.as_ref(), &self.uri)?;
         append_query(&mut url, &self.query);
         let uri: Uri = url.as_str().parse().map_err(|e| {
             InvalidRequest::with_source("failed to build request URI", e)
         })?;
 
         let mut headers = merge_headers(&config.default_headers, &self.headers);
+        if let Some((username, password)) = userinfo {
+            if !headers.contains_key(AUTHORIZATION) {
+                insert_basic_auth(&mut headers, &username, Some(&password))?;
+            }
+        }
         crate::core::options::maybe_add_accept_encoding(&mut headers, self.options.decompress);
 
         let mut body = self.body;

@@ -135,7 +135,7 @@ impl std::fmt::Debug for AsyncClient {
 impl Builder<AsyncMode> {
     /// Build the async client.
     pub fn build(self) -> std::result::Result<AsyncClient, BuilderError> {
-        let handler = Self::build_handler(&self.config);
+        let handler = Self::build_handler(&self.config)?;
         let stack = Self::build_stack(&self.config, handler.clone());
         Ok(AsyncClient {
             inner: Arc::new(AsyncInner {

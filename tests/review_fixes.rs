@@ -1,0 +1,1074 @@
+#![allow(clippy::result_large_err)]
+#![allow(deprecated)]
+
+//! Regression tests for the independent review findings.
+
+#[test]
+fn core_error_types_are_exported_from_crate_root() {
+    fn assert_error_type<T: std::error::Error + Send + Sync + 'static>() {}
+    assert_error_type::<vidalia::BodyError>();
+    assert_error_type::<vidalia::BuilderError>();
+    assert_error_type::<vidalia::ConnectError>();
+    assert_error_type::<vidalia::DecodeError>();
+    assert_error_type::<vidalia::InvalidRequest>();
+    assert_error_type::<vidalia::ProxyError>();
+    assert_error_type::<vidalia::TimeoutError>();
+    assert_error_type::<vidalia::TlsError>();
+    fn assert_reason(_: vidalia::RedirectErrorReason) {}
+    assert_reason(vidalia::RedirectErrorReason::TooManyHops);
+    let _: Option<vidalia::BoxError> = None;
+    let _: vidalia::Result<()> = Ok(());
+}
+
+#[cfg(all(feature = "blocking", not(feature = "hyper"), not(feature = "mock")))]
+mod no_handler_tests {
+    use vidalia::Client;
+
+    #[test]
+    fn client_builder_returns_error_when_no_handler_is_available() {
+        let err = match Client::builder().build() {
+            Ok(_) => panic!("build must fail without a handler"),
+            Err(err) => err,
+        };
+        assert!(
+            err.message().contains("no transport handler"),
+            "expected missing-handler BuilderError, got {err}"
+        );
+    }
+}
+
+#[cfg(feature = "hyper")]
+mod network_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls", feature = "redirect"))]
+    use std::time::Instant;
+
+    use http::StatusCode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+    #[cfg(feature = "redirect")]
+    use vidalia::core::error::HttpStatusError;
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    use vidalia::core::error::{TimeoutPhase, TlsError};
+    use vidalia::AsyncClient;
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    use vidalia::TlsBackend;
+
+    async fn read_head(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    if buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn spawn_origin(
+        body: &'static str,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let rec = records.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = rec.clone();
+                tokio::spawn(async move {
+                    let head = read_head(&mut stream).await;
+                    rec.lock().unwrap().push(head);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, records, handle)
+    }
+
+    #[tokio::test]
+    async fn h1_connect_timeout_does_not_bound_response_head_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        });
+
+        let client = AsyncClient::builder()
+            .connect_timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{}/slow-headers", addr.port());
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .expect("connect_timeout must not include waiting for response headers");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.await.unwrap();
+    }
+
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    #[tokio::test]
+    async fn h1_slow_tls_handshake_reports_connect_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Read the ClientHello and then stall without answering.
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        });
+
+        let client = AsyncClient::builder()
+            .connect_timeout(Duration::from_millis(80))
+            .verify_tls(false)
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let started = Instant::now();
+        let err = client
+            .get(&url)
+            .send()
+            .await
+            .expect_err("stalled TLS handshake must time out");
+        assert!(started.elapsed() < Duration::from_millis(450));
+        let timeout = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .expect("timeout error");
+        assert_eq!(timeout.phase(), TimeoutPhase::Connect);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn m3_upload_progress_preserves_content_length_framing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let slot = head_slot.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut stream).await;
+            *slot.lock().unwrap() = Some(head);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        });
+
+        let stats_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = stats_calls.clone();
+        let client = AsyncClient::builder()
+            .on_stats(move |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{}/upload", addr.port());
+        let resp = client
+            .post(&url)
+            .body("hello")
+            .send()
+            .await
+            .expect("request succeeds");
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.await.unwrap();
+
+        let head = head_slot.lock().unwrap().clone().unwrap().to_ascii_lowercase();
+        assert!(head.contains("content-length: 5"), "head was: {head}");
+        assert!(!head.contains("transfer-encoding"), "head was: {head}");
+        assert!(stats_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn m4_url_userinfo_becomes_basic_auth_and_is_not_in_host() {
+        let (addr, records, server) = spawn_origin("ok").await;
+        let client = AsyncClient::builder().build().unwrap();
+        let url = format!("http://alice:s%40cret@127.0.0.1:{}/private", addr.port());
+        let resp = client.get(&url).send().await.expect("request succeeds");
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.abort();
+
+        let head = records.lock().unwrap()[0].clone();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: basic ywxpy2u6c0bjcmv0"),
+            "head was: {head}"
+        );
+        let host_line = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+            .unwrap();
+        assert!(!host_line.contains("alice"), "host leaked userinfo: {host_line}");
+        assert!(!host_line.contains('@'), "host leaked userinfo: {host_line}");
+    }
+
+    #[cfg(feature = "redirect")]
+    #[tokio::test]
+    async fn m5_cross_origin_redirect_removes_stale_host() {
+        let (target_addr, target_records, target_server) = spawn_origin("final").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = listener.local_addr().unwrap();
+        let target_url = format!("http://127.0.0.1:{}/landing", target_addr.port());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let client = AsyncClient::builder().build().unwrap();
+        let start_url = format!("http://127.0.0.1:{}/start", redirect_addr.port());
+        let resp = client
+            .get(&start_url)
+            .header("host", "stale.example")
+            .unwrap()
+            .send()
+            .await
+            .expect("redirect succeeds");
+        assert_eq!(resp.text().await.unwrap(), "final");
+        server.abort();
+        target_server.abort();
+
+        let head = target_records.lock().unwrap()[0].clone();
+        let host_line = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+            .unwrap();
+        assert!(!host_line.contains("stale.example"), "host was: {host_line}");
+        assert!(
+            host_line.contains(&target_addr.port().to_string()),
+            "host was: {host_line}"
+        );
+    }
+
+    #[cfg(feature = "redirect")]
+    #[tokio::test]
+    async fn m6_redirect_drain_is_bounded_for_large_body() {
+        let (target_addr, _target_records, target_server) = spawn_origin("final").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = listener.local_addr().unwrap();
+        let target_url = format!("http://127.0.0.1:{}/landing", target_addr.port());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 10000000\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..8 {
+                if stream.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+            // Stall without finishing the advertised body.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+
+        let client = AsyncClient::builder().build().unwrap();
+        let start_url = format!("http://127.0.0.1:{}/start", redirect_addr.port());
+        let started = Instant::now();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get(&start_url).send(),
+        )
+        .await
+        .expect("redirect must not hang draining a huge body")
+        .expect("redirect succeeds");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "final");
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        server.abort();
+        target_server.abort();
+    }
+
+    #[cfg(feature = "redirect")]
+    #[tokio::test]
+    async fn l8_http_status_error_records_final_redirect_target() {
+        let (target_addr, _records, target_server) = spawn_origin("unused").await;
+        // Replace the target with a server that answers 404.
+        target_server.abort();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let not_found_addr = listener.local_addr().unwrap();
+        let not_found = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                )
+                .await;
+        });
+        let target_url = format!("http://127.0.0.1:{}/final", not_found_addr.port());
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = tokio::spawn(async move {
+            let (mut stream, _) = redirect_listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let _ = target_addr;
+
+        let client = AsyncClient::builder().build().unwrap();
+        let start_url = format!("http://127.0.0.1:{}/start", redirect_addr.port());
+        let err = client
+            .get(&start_url)
+            .send()
+            .await
+            .expect_err("404 after redirect is an error");
+        let http = err
+            .downcast_ref::<HttpStatusError>()
+            .expect("http status error");
+        assert_eq!(http.status(), StatusCode::NOT_FOUND);
+        assert_eq!(http.uri().path(), "/final");
+        assert_eq!(http.uri().port_u16(), Some(not_found_addr.port()));
+        redirect_server.abort();
+        not_found.abort();
+    }
+
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    #[tokio::test]
+    async fn m8_tls_failure_is_tls_error_not_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        // Legacy pooled path.
+        let client = AsyncClient::builder().build().unwrap();
+        let err = client.get(&url).send().await.expect_err("TLS must fail");
+        assert!(
+            err.is::<TlsError>(),
+            "expected Tls error, got {err:?} ({err})"
+        );
+        assert!(!err.is_connect(), "TLS failure misclassified: {err:?}");
+
+        // Manual path (connect_timeout forces manual connection handling).
+        let client = AsyncClient::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let err = client.get(&url).send().await.expect_err("TLS must fail");
+        assert!(
+            err.is::<TlsError>(),
+            "expected manual-path Tls error, got {err:?} ({err})"
+        );
+        assert!(!err.is_connect());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn l3_connect_time_recorded_and_stats_finalize_on_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let stats_slot: Arc<Mutex<Option<vidalia::TransferStats>>> = Arc::new(Mutex::new(None));
+        let slot = stats_slot.clone();
+        let client = AsyncClient::builder()
+            .on_stats(move |stats| {
+                *slot.lock().unwrap() = Some(stats);
+            })
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{}/partial", addr.port());
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(stats_slot.lock().unwrap().is_none());
+        drop(resp);
+        let stats = stats_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("drop must finalize stats");
+        assert!(stats.connect_time().is_some(), "connect_time not recorded");
+        assert_eq!(stats.status(), Some(StatusCode::OK));
+        server.abort();
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    fn spawn_tls_origin(
+        require_client_auth: bool,
+        body: &'static str,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cert =
+            rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
+        #[cfg(feature = "rustls-tls")]
+        let ca_cert =
+            rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/ca.der")[..]);
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(&include_bytes!("fixtures/key.der")[..]),
+        );
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap();
+        let config = if require_client_auth {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca_cert.clone()).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap();
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![cert], key)
+                .unwrap()
+        } else {
+            builder
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap()
+        };
+        let config = Arc::new(config);
+        let handle = std::thread::spawn(move || {
+            let Ok((tcp, _)) = listener.accept() else {
+                return;
+            };
+            let conn = rustls::ServerConnection::new(config).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match Read::read(&mut tls, &mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = tls.write_all(response.as_bytes());
+            let _ = tls.flush();
+        });
+        (addr, handle)
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[tokio::test]
+    async fn m13_custom_ca_and_explicit_rustls_backend() {
+        let (addr, server) = spawn_tls_origin(false, "trusted");
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let client = AsyncClient::builder()
+            .tls_backend(TlsBackend::Rustls)
+            .tls_ca_cert_der(&include_bytes!("fixtures/ca.der")[..])
+            .build()
+            .unwrap();
+        let resp = client.get(&url).send().await.expect("custom CA accepted");
+        assert_eq!(resp.text().await.unwrap(), "trusted");
+        server.join().unwrap();
+
+        // Without the custom CA the same server must fail verification.
+        let (addr, server) = spawn_tls_origin(false, "trusted");
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let client = AsyncClient::builder().build().unwrap();
+        let err = client
+            .get(&url)
+            .send()
+            .await
+            .expect_err("self-signed certificate is untrusted by default");
+        assert!(err.is::<TlsError>(), "expected Tls error, got {err}");
+        let _ = server.join();
+
+        // verify_tls(false) still disables verification.
+        let (addr, server) = spawn_tls_origin(false, "insecure");
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let client = AsyncClient::builder().verify_tls(false).build().unwrap();
+        let resp = client.get(&url).send().await.expect("verify disabled");
+        assert_eq!(resp.text().await.unwrap(), "insecure");
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[tokio::test]
+    async fn m13_rustls_client_identity_is_presented() {
+        let (addr, server) = spawn_tls_origin(true, "mtls");
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let client = AsyncClient::builder()
+            .tls_ca_cert_der(&include_bytes!("fixtures/ca.der")[..])
+            .tls_client_identity_pkcs8(
+                &include_bytes!("fixtures/client_cert.der")[..],
+                &include_bytes!("fixtures/client_key.der")[..],
+            )
+            .build()
+            .unwrap();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .expect("client certificate accepted by mTLS server");
+        assert_eq!(resp.text().await.unwrap(), "mtls");
+        server.join().unwrap();
+    }
+
+    #[cfg(all(feature = "native-tls", not(feature = "rustls-tls")))]
+    fn spawn_tls_origin(
+        _require_client_auth: bool,
+        body: &'static str,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        use base64::Engine as _;
+
+        fn pem(der: &[u8], label: &str) -> Vec<u8> {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+            let mut out = format!("-----BEGIN {label}-----\n");
+            for chunk in encoded.as_bytes().chunks(64) {
+                out.push_str(std::str::from_utf8(chunk).unwrap());
+                out.push('\n');
+            }
+            out.push_str(&format!("-----END {label}-----\n"));
+            out.into_bytes()
+        }
+
+        let cert_pem = pem(&include_bytes!("fixtures/cert.der")[..], "CERTIFICATE");
+        let key_pem = pem(&include_bytes!("fixtures/key.der")[..], "PRIVATE KEY");
+        let identity = native_tls::Identity::from_pkcs8(&cert_pem, &key_pem).unwrap();
+        let acceptor = native_tls::TlsAcceptor::new(identity).unwrap();
+        let handle = std::thread::spawn(move || {
+            let Ok((tcp, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp) else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match tls.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = tls.write_all(response.as_bytes());
+            let _ = tls.flush();
+        });
+        (addr, handle)
+    }
+
+    #[cfg(all(feature = "rustls-tls", feature = "native-tls"))]
+    #[tokio::test]
+    async fn m13_native_tls_client_identity_is_presented() {
+        let (addr, server) = spawn_tls_origin(true, "native-mtls");
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let client = AsyncClient::builder()
+            .tls_backend(TlsBackend::NativeTls)
+            .tls_ca_cert_der(&include_bytes!("fixtures/ca.der")[..])
+            .tls_client_identity_pkcs8(
+                &include_bytes!("fixtures/client_cert.der")[..],
+                &include_bytes!("fixtures/client_key.der")[..],
+            )
+            .build()
+            .unwrap();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .expect("native-tls client certificate accepted by mTLS server");
+        assert_eq!(resp.text().await.unwrap(), "native-mtls");
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "native-tls")]
+    #[tokio::test]
+    async fn m13_native_tls_backend_with_custom_ca() {
+        let (addr, server) = spawn_tls_origin(false, "native");
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let client = AsyncClient::builder()
+            .tls_backend(TlsBackend::NativeTls)
+            .tls_ca_cert_der(&include_bytes!("fixtures/ca.der")[..])
+            .build()
+            .unwrap();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .expect("native-tls backend with custom CA");
+        assert_eq!(resp.text().await.unwrap(), "native");
+        server.join().unwrap();
+    }
+}
+
+#[cfg(feature = "decompress")]
+mod decompress_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use futures_util::stream;
+    use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
+    use vidalia::core::error::{Error, TimeoutPhase};
+    use vidalia::core::options::Options;
+    use vidalia::core::request::Request;
+    use vidalia::core::response::Response;
+    use vidalia::core::stack::{handler_fn, Stack};
+    use vidalia::middleware::Decompress;
+    use vidalia::Body;
+
+    const DEFLATE_PAYLOAD: &[u8] = b"deflate zlib payload";
+    const ZLIB_BYTES: &[u8] = &[
+        120, 156, 75, 73, 77, 203, 73, 44, 73, 85, 168, 202, 201, 76, 82, 40, 72, 172, 204, 201,
+        79, 76, 1, 0, 80, 123, 7, 177,
+    ];
+    const RAW_DEFLATE_BYTES: &[u8] = &[
+        75, 73, 77, 203, 73, 44, 73, 85, 168, 202, 201, 76, 82, 40, 72, 172, 204, 201, 79, 76, 1, 0,
+    ];
+    const GZIP_BYTES: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 73, 77, 203, 73, 44, 73, 85, 168, 202, 201, 76, 82,
+        40, 72, 172, 204, 201, 79, 76, 1, 0, 98, 233, 155, 121, 20, 0, 0, 0,
+    ];
+
+    fn encoded_response(
+        status: StatusCode,
+        encoding: &'static str,
+        bytes: &'static [u8],
+    ) -> (StatusCode, HeaderMap, Option<&'static [u8]>) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("content-encoding"),
+            HeaderValue::from_static(encoding),
+        );
+        headers.insert(
+            HeaderName::from_static("content-length"),
+            HeaderValue::from_str(&bytes.len().to_string()).unwrap(),
+        );
+        let body = if bytes.is_empty() { None } else { Some(bytes) };
+        (status, headers, body)
+    }
+
+    async fn run_decompress(
+        status: StatusCode,
+        headers: HeaderMap,
+        bytes: Option<&'static [u8]>,
+    ) -> vidalia::Result<Response> {
+        let headers = Arc::new(headers);
+        let handler = handler_fn(move |_req, _opts| {
+            let headers = (*headers).clone();
+            async move {
+                let body = match bytes {
+                    Some(bytes) => Body::from_bytes(Bytes::from_static(bytes)),
+                    None => Body::Empty,
+                };
+                Ok(Response::from_parts(
+                    status,
+                    headers,
+                    body,
+                    http::Extensions::new(),
+                    Version::HTTP_11,
+                ))
+            }
+        });
+        let stack = Stack::new(vec![Arc::new(Decompress)], Arc::new(handler));
+        let req = Request::new(Method::GET, Uri::from_static("http://test.invalid/"));
+        stack.execute(req, Options::default()).await
+    }
+
+    #[tokio::test]
+    async fn h2_deflate_decodes_zlib_wrapper() {
+        let resp = run_decompress(StatusCode::OK, encoded_response(StatusCode::OK, "deflate", ZLIB_BYTES).1, Some(ZLIB_BYTES))
+            .await
+            .unwrap();
+        assert_eq!(resp.bytes().await.unwrap(), DEFLATE_PAYLOAD);
+    }
+
+    #[tokio::test]
+    async fn h2_deflate_still_decodes_raw_deflate() {
+        let resp = run_decompress(StatusCode::OK, encoded_response(StatusCode::OK, "deflate", RAW_DEFLATE_BYTES).1, Some(RAW_DEFLATE_BYTES))
+            .await
+            .unwrap();
+        assert_eq!(resp.bytes().await.unwrap(), DEFLATE_PAYLOAD);
+    }
+
+    #[tokio::test]
+    async fn m1_empty_bodies_skip_decoder() {
+        for status in [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED] {
+            let (status, headers, body) = encoded_response(status, "gzip", &[]);
+            let resp = run_decompress(status, headers, body).await.unwrap();
+            assert_eq!(resp.bytes().await.unwrap(), Bytes::new());
+        }
+        // HEAD response with Content-Encoding: gzip and no body.
+        let (status, headers, body) = encoded_response(StatusCode::OK, "gzip", &[]);
+        let _ = body;
+        let headers = Arc::new(headers);
+        let handler = handler_fn(move |_req, _opts| {
+            let headers = (*headers).clone();
+            async move {
+                Ok(Response::from_parts(
+                    status,
+                    headers,
+                    Body::Empty,
+                    http::Extensions::new(),
+                    Version::HTTP_11,
+                ))
+            }
+        });
+        let stack = Stack::new(vec![Arc::new(Decompress)], Arc::new(handler));
+        let req = Request::new(Method::HEAD, Uri::from_static("http://test.invalid/"));
+        let resp = stack.execute(req, Options::default()).await.unwrap();
+        assert_eq!(resp.bytes().await.unwrap(), Bytes::new());
+    }
+
+    #[tokio::test]
+    async fn m2_decoder_propagates_timeout_error_variant() {
+        let handler = handler_fn(|_req, _opts| async move {
+            let first = Bytes::from_static(&GZIP_BYTES[..24]);
+            let err = Error::Timeout(vidalia::TimeoutError::new(
+                TimeoutPhase::Body,
+                Some(Duration::from_millis(5)),
+            ));
+            let body_stream = stream::iter(vec![Ok(first), Err(err)]);
+            let mut resp = Response::new(StatusCode::OK, Body::from_stream(body_stream));
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-encoding"),
+                HeaderValue::from_static("gzip"),
+            );
+            Ok(resp)
+        });
+        let stack = Stack::new(vec![Arc::new(Decompress)], Arc::new(handler));
+        let req = Request::new(Method::GET, Uri::from_static("http://test.invalid/"));
+        let resp = stack.execute(req, Options::default()).await.unwrap();
+        let err = resp.bytes().await.expect_err("body error must surface");
+        assert!(err.is_timeout(), "expected timeout, got {err:?} ({err})");
+        let timeout = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .expect("original TimeoutError must remain downcastable");
+        assert_eq!(timeout.phase(), TimeoutPhase::Body);
+    }
+}
+
+#[cfg(feature = "cookies")]
+mod cookie_tests {
+    use std::sync::Arc;
+
+    use url::Url;
+    use vidalia::middleware::MemoryCookieStore;
+    use vidalia::middleware::CookieStore;
+
+    #[test]
+    fn m7_secure_cookie_from_http_is_ignored_without_overwriting() {
+        let store = MemoryCookieStore::new();
+        let http_url = Url::parse("http://example.test/path").unwrap();
+        store.store_cookies(&http_url, &["sid=original; Path=/".to_string()]);
+        store.store_cookies(
+            &http_url,
+            &["sid=injected; Path=/; Secure".to_string()],
+        );
+        assert_eq!(store.cookies_for_url(&http_url), vec!["sid=original"]);
+        assert_eq!(store.len(), 1);
+
+        let https_url = Url::parse("https://example.test/path").unwrap();
+        assert_eq!(store.cookies_for_url(&https_url), vec!["sid=original"]);
+    }
+
+    #[test]
+    fn m7_secure_cookie_in_a_different_name_from_http_is_not_stored() {
+        let store = MemoryCookieStore::new();
+        let http_url = Url::parse("http://example.test/").unwrap();
+        store.store_cookies(&http_url, &["new=value; Secure".to_string()]);
+        assert!(store.is_empty());
+        let https_url = Url::parse("https://example.test/").unwrap();
+        assert!(store.cookies_for_url(&https_url).is_empty());
+    }
+
+    #[test]
+    fn l5_single_label_domain_is_rejected() {
+        let store = Arc::new(MemoryCookieStore::new());
+        let url = Url::parse("http://sub.example.test/").unwrap();
+        store.store_cookies(&url, &["bad=1; Domain=test".to_string()]);
+        assert!(store.is_empty());
+        store.store_cookies(&url, &["good=1; Domain=example.test".to_string()]);
+        assert_eq!(store.cookies_for_url(&url), vec!["good=1"]);
+    }
+}
+
+#[cfg(feature = "blocking")]
+mod blocking_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use futures_util::stream;
+    use http::StatusCode;
+    use vidalia::core::body::Body;
+    use vidalia::core::error::{Error as CoreError, TimeoutPhase};
+    use vidalia::core::response::Response as CoreResponse;
+    use vidalia::core::stack::handler_fn;
+    use vidalia::{Client, Error, TimeoutError};
+
+    fn blocking_client_with(handler: impl vidalia::middleware::Handler) -> Client {
+        Client::builder()
+            .base_uri("http://example.test/")
+            .unwrap()
+            .handler(handler)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn m9_response_keeps_runtime_alive_after_client_drop() {
+        let handler = handler_fn(|_req, _opts| async {
+            Ok(CoreResponse::new(StatusCode::OK, "still alive"))
+        });
+        let client = blocking_client_with(handler);
+        let resp = client.get("/data").send().expect("response");
+        drop(client);
+        assert_eq!(resp.text().expect("text after client drop"), "still alive");
+
+        let handler = handler_fn(|_req, _opts| async {
+            Ok(CoreResponse::new(StatusCode::OK, "reader alive"))
+        });
+        let client = blocking_client_with(handler);
+        let resp = client.get("/reader").send().expect("response");
+        drop(client);
+        let mut reader = resp.into_reader();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut text).unwrap();
+        assert_eq!(text, "reader alive");
+    }
+
+    #[test]
+    fn m10_blocking_error_walks_source_chain() {
+        let timeout = TimeoutError::new(TimeoutPhase::ResponseHead, Some(Duration::from_millis(3)));
+        let wrapped = Error::Other(Box::new(timeout));
+        assert!(wrapped.is_timeout());
+        assert!(wrapped.is::<TimeoutError>());
+        assert!(wrapped.downcast_ref::<TimeoutError>().is_some());
+        assert!(wrapped.source_as::<TimeoutError>().is_some());
+        assert_eq!(
+            wrapped.downcast_ref::<TimeoutError>().unwrap().phase(),
+            TimeoutPhase::ResponseHead
+        );
+
+        #[derive(Debug)]
+        struct Wrapper(TimeoutError);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "wrapper: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let nested = Error::custom(Wrapper(TimeoutError::new(
+            TimeoutPhase::Body,
+            Some(Duration::from_millis(7)),
+        )));
+        assert!(nested.is_timeout());
+        assert!(nested.is::<TimeoutError>());
+        let found = nested.downcast_ref::<TimeoutError>().expect("nested timeout");
+        assert_eq!(found.phase(), TimeoutPhase::Body);
+        assert!(!nested.is_connect());
+    }
+
+    #[test]
+    fn l1_failed_body_read_is_cached_and_returned_repeatedly() {
+        let handler = handler_fn(|_req, _opts| async {
+            let err = CoreError::Timeout(TimeoutError::new(
+                TimeoutPhase::Body,
+                Some(Duration::from_millis(11)),
+            ));
+            let body = Body::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"part")), Err(err)]));
+            let mut resp = CoreResponse::new(StatusCode::OK, body);
+            resp.headers_mut().insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_static("100"),
+            );
+            Ok(resp)
+        });
+        let client = blocking_client_with(handler);
+        let resp = Arc::new(client.get("/broken").send().expect("response"));
+        let first = resp.bytes().expect_err("first read fails");
+        assert!(first.is_timeout(), "first error: {first}");
+        assert!(first.is::<TimeoutError>());
+
+        let second = resp.bytes().expect_err("repeat read must keep failing");
+        assert!(second.is_timeout(), "second error: {second}");
+        assert!(second.is::<TimeoutError>());
+
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let resp = resp.clone();
+                std::thread::spawn(move || {
+                    let err = resp.bytes().expect_err("concurrent read must fail");
+                    assert!(err.is::<TimeoutError>(), "concurrent error: {err}");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "retry")]
+mod retry_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use http::{Method, StatusCode, Uri};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vidalia::core::body::Body;
+    use vidalia::core::options::Options;
+    use vidalia::core::request::Request;
+    use vidalia::core::response::Response;
+    use vidalia::core::stack::{handler_fn, Stack};
+    use vidalia::middleware::{Retry, RetryCount};
+    use vidalia::{AsyncClient, RetryPolicy};
+
+    #[tokio::test]
+    async fn l2_retry_count_zero_for_unreplayable_body_early_return() {
+        let handler = handler_fn(|_req, _opts| async {
+            Ok(Response::new(StatusCode::OK, "once"))
+        });
+        let stack = Stack::new(vec![Arc::new(Retry)], Arc::new(handler));
+        let req = Request::new(Method::POST, Uri::from_static("http://test.invalid/upload"));
+        let mut req = req;
+        *req.body_mut() = Body::from_stream(futures_util::stream::iter(vec![Ok(
+            Bytes::from_static(b"stream"),
+        )]));
+        let opts = Options::default().retry(RetryPolicy::exponential(3).base_delay(Duration::ZERO).jitter(false));
+        let resp = stack.execute(req, opts).await.unwrap();
+        let count = resp.extensions().get::<RetryCount>().expect("RetryCount inserted");
+        assert_eq!(count.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn l2_retry_after_is_capped_by_max_delay_and_body_drain_bounded() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut tmp = [0u8; 1024];
+            let _ = stream.read(&mut tmp).await;
+            let head = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3600\r\nContent-Length: 10000000\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes()).await;
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..8 {
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+
+            let Ok(Ok((mut second, _))) =
+                tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
+            else {
+                return;
+            };
+            let _ = second.read(&mut tmp).await;
+            let _ = second
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+        });
+
+        let policy = RetryPolicy::exponential(1)
+            .base_delay(Duration::from_millis(5))
+            .max_delay(Duration::from_millis(30))
+            .jitter(false)
+            .honor_retry_after(true);
+        let client = AsyncClient::builder().retry(policy).build().unwrap();
+        let url = format!("http://127.0.0.1:{}/retry", addr.port());
+        let started = Instant::now();
+        let resp = tokio::time::timeout(Duration::from_secs(2), client.get(&url).send())
+            .await
+            .expect("retry must not sleep 3600s nor drain huge body")
+            .expect("eventually succeeds");
+        assert!(started.elapsed() < Duration::from_millis(700));
+        assert_eq!(
+            resp.extensions().get::<RetryCount>().map(RetryCount::count),
+            Some(1)
+        );
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.abort();
+    }
+}

@@ -2,14 +2,18 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "rustls-tls")]
+use std::time::Instant;
 
 use http::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use vidalia::core::error::{Error, ProxyError, TimeoutPhase};
+use vidalia::core::error::{Error, ProxyError};
+#[cfg(feature = "rustls-tls")]
+use vidalia::core::error::TimeoutPhase;
 use vidalia::{AsyncClient, ProxyConfig};
 
 /// Read an HTTP request head (up to the blank line) from `stream`.
@@ -125,6 +129,7 @@ async fn spawn_forward_proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHand
     (addr, records, handle)
 }
 
+#[cfg(feature = "rustls-tls")]
 #[derive(Clone, Copy)]
 enum ConnectMode {
     Tunnel,
@@ -132,6 +137,7 @@ enum ConnectMode {
 }
 
 /// A minimal HTTP CONNECT proxy.
+#[cfg(feature = "rustls-tls")]
 async fn spawn_connect_proxy(mode: ConnectMode) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -341,6 +347,42 @@ async fn https_via_connect_proxy_establishes_tunnel_and_tls() {
 
 #[cfg(feature = "rustls-tls")]
 #[tokio::test]
+async fn connect_tunnel_supports_large_proxy_response_headers() {
+    let (tls_addr, tls_handle) = spawn_tls_origin("large connect header");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(
+            head.starts_with(&format!("CONNECT 127.0.0.1:{} HTTP/1.1", tls_addr.port())),
+            "{head}"
+        );
+        let mut upstream = TcpStream::connect(tls_addr).await.unwrap();
+        let padding = "a".repeat(9 * 1024);
+        let response = format!(
+            "HTTP/1.1 200 Connection Established\r\nX-Padding: {padding}\r\n\r\n"
+        );
+        if client.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://127.0.0.1:{}", proxy_addr.port())).unwrap())
+        .verify_tls(false)
+        .build()
+        .unwrap();
+    let url = format!("https://127.0.0.1:{}/large-header", tls_addr.port());
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "large connect header");
+    proxy_handle.abort();
+    tls_handle.join().unwrap();
+}
+
+#[cfg(feature = "rustls-tls")]
+#[tokio::test]
 async fn connect_rejection_maps_to_proxy_error_with_auth_header() {
     let tls_port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -415,5 +457,111 @@ async fn connect_timeout_covers_proxy_tunnel() {
         Error::Timeout(timeout) => assert_eq!(timeout.phase(), TimeoutPhase::Connect),
         other => panic!("expected connect timeout, got {other:?}"),
     }
+    proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn m4_userinfo_is_converted_and_not_leaked_via_forward_proxy() {
+    let (origin_addr, origin_records, origin_handle) = spawn_origin("private ok").await;
+    let (proxy_addr, proxy_records, proxy_handle) = spawn_forward_proxy().await;
+    let proxy_url = format!("http://puser:ppass@127.0.0.1:{}", proxy_addr.port());
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(&proxy_url).unwrap())
+        .build()
+        .unwrap();
+    let url = format!("http://alice:s%40cret@127.0.0.1:{}/private", origin_addr.port());
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), "private ok");
+
+    let proxy_head = proxy_records.lock().unwrap()[0].clone();
+    assert!(
+        proxy_head.starts_with(&format!(
+            "GET http://127.0.0.1:{}/private HTTP/1.1",
+            origin_addr.port()
+        )),
+        "proxy head: {proxy_head}"
+    );
+    let proxy_lower = proxy_head.to_ascii_lowercase();
+    assert!(!proxy_lower.contains("alice"), "userinfo leaked to proxy: {proxy_head}");
+    assert!(!proxy_lower.contains("s%40cret"), "userinfo leaked to proxy: {proxy_head}");
+    assert!(
+        proxy_lower.contains("proxy-authorization: basic "),
+        "missing proxy auth: {proxy_head}"
+    );
+    assert!(
+        proxy_head.contains("Basic cHVzZXI6cHBhc3M="),
+        "proxy auth credentials mismatch: {proxy_head}"
+    );
+
+    let origin_head = origin_records.lock().unwrap()[0].clone();
+    let origin_lower = origin_head.to_ascii_lowercase();
+    assert!(
+        origin_lower.contains("authorization: basic ywxpy2u6c0bjcmv0"),
+        "target did not receive Authorization: {origin_head}"
+    );
+    let host_line = origin_head
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("host:"))
+        .unwrap();
+    assert!(!host_line.contains("alice") && !host_line.contains('@'), "{host_line}");
+    origin_handle.abort();
+    proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn l7_forward_proxy_407_maps_to_proxy_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_head(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://127.0.0.1:{}", proxy_addr.port())).unwrap())
+        .build()
+        .unwrap();
+    let err = client
+        .get("http://127.0.0.1:1/blocked")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Proxy(_)), "expected Proxy error, got {err:?}");
+    assert!(err.is::<ProxyError>());
+    proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn h1_connect_timeout_does_not_bound_proxy_response_head() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_head(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+        }
+    });
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://127.0.0.1:{}", proxy_addr.port())).unwrap())
+        .connect_timeout(Duration::from_millis(80))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .get("http://127.0.0.1:1/delayed")
+        .send()
+        .await
+        .expect("delay in response head must not be governed by connect_timeout");
+    assert_eq!(response.text().await.unwrap(), "ok");
     proxy_handle.abort();
 }

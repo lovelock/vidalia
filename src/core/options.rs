@@ -585,6 +585,9 @@ impl RetryPolicy {
     }
 
     /// Upper bound on the compute/backoff delay and `Retry-After`.
+    ///
+    /// `Retry-After` values larger than this cap are clamped to `max_delay`
+    /// (configure a larger `max_delay` to honor longer server requests).
     pub fn max_delay(mut self, delay: Duration) -> Self {
         self.max_delay = Some(delay);
         self
@@ -626,6 +629,8 @@ impl RetryPolicy {
     }
 
     /// Whether `Retry-After` response headers are honored.
+    ///
+    /// When honored, the parsed delay is capped by [`Self::max_delay`].
     pub fn honor_retry_after(mut self, enabled: bool) -> Self {
         self.honor_retry_after = enabled;
         self

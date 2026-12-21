@@ -1,7 +1,9 @@
 //! Retry middleware.
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 
+use crate::core::body::Body;
 use crate::core::error::Result;
 use crate::core::options::{Options, RetryPolicy};
 use crate::core::request::Request;
@@ -10,9 +12,11 @@ use crate::core::stack::{Middleware, Next};
 
 /// Number of retries performed before the final response.
 ///
-/// Inserted into `Response.extensions` by the [`Retry`] middleware for
-/// successful (non-error) final responses. A value of `0` means the first
-/// attempt succeeded (or failed without a retryable condition).
+/// Inserted into `Response.extensions` by the [`Retry`] middleware for every
+/// `Ok` response it returns while a retry policy is active, including
+/// non-idempotent / non-replayable early returns and responses whose final
+/// attempt failed. A value of `0` means no retry was performed. Error results
+/// (`Err`) have no response to carry the extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RetryCount(pub u32);
 
@@ -20,6 +24,39 @@ impl RetryCount {
     /// Number of retries performed.
     pub fn count(&self) -> u32 {
         self.0
+    }
+}
+
+const MAX_RETRY_DRAIN_BYTES: usize = 64 * 1024;
+const RETRY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+async fn drain_retry_body(body: Body) {
+    let drain = async move {
+        let mut stream = body.into_stream();
+        let mut read = 0usize;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    read = read.saturating_add(chunk.len());
+                    if read >= MAX_RETRY_DRAIN_BYTES {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(RETRY_DRAIN_TIMEOUT, drain).await;
+}
+
+fn finish(result: Result<Response>, retries_done: usize) -> Result<Response> {
+    match result {
+        Ok(mut resp) => {
+            resp.extensions_mut()
+                .insert(RetryCount(retries_done as u32));
+            Ok(resp)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -42,13 +79,15 @@ impl Middleware for Retry {
         };
 
         if !policy.allows_method(req.method()) {
-            return next.run(req, opts).await;
+            let result = next.run(req, opts).await;
+            return finish(result, 0);
         }
 
         // Keep a pristine, replayable copy of the request. If the body is a
         // one-shot stream we cannot retry; run the request once and return.
         let Some(replay_source) = req.try_clone() else {
-            return next.run(req, opts).await;
+            let result = next.run(req, opts).await;
+            return finish(result, 0);
         };
 
         let mut attempt_req = req;
@@ -67,13 +106,13 @@ impl Middleware for Retry {
             };
 
             if !should_retry || retries_done >= policy.max_retries() {
-                return match result {
-                    Ok(mut resp) => {
-                        resp.extensions_mut().insert(RetryCount(retries_done as u32));
-                        Ok(resp)
-                    }
-                    Err(err) => Err(err),
-                };
+                return finish(result, retries_done);
+            }
+
+            // Discard a bounded prefix of the retryable response body before
+            // the next attempt; dropping the rest releases its connection.
+            if let Ok(resp) = result {
+                drain_retry_body(resp.into_body()).await;
             }
 
             let delay = retry_after.unwrap_or_else(|| policy.backoff_delay(retries_done + 1));

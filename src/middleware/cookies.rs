@@ -38,6 +38,11 @@ struct StoredCookie {
     path: String,
     secure: bool,
     expires_at: Option<SystemTime>,
+    // Metadata preserved for future public cookie inspection APIs.
+    #[allow(dead_code)]
+    http_only: bool,
+    #[allow(dead_code)]
+    same_site: Option<String>,
 }
 
 impl StoredCookie {
@@ -176,12 +181,14 @@ impl MemoryCookieStore {
         let host_only = attr_domain.is_none();
         let domain = match attr_domain {
             Some(ref d) => {
-                if d.is_empty() || !domain_matches(&host, d) {
-                    return;
-                }
-                // Do not let a domain attribute broaden a cookie set by an IP
-                // address literal.
-                if host.parse::<IpAddr>().is_ok() && host != *d {
+                // Reject single-label domains (top-level-domain style
+                // values such as `Domain=com`) and domain attributes on IP
+                // address literals. A full public-suffix list is out of scope.
+                if d.is_empty()
+                    || !d.contains('.')
+                    || !domain_matches(&host, d)
+                    || host.parse::<IpAddr>().is_ok()
+                {
                     return;
                 }
                 d.clone()
@@ -195,6 +202,14 @@ impl MemoryCookieStore {
         };
         let secure = parsed.secure().unwrap_or(false);
         let is_https = url.scheme().eq_ignore_ascii_case("https");
+        // A `Secure` cookie received over plain HTTP must be ignored entirely:
+        // it may neither be stored nor overwrite/delete an existing cookie.
+        if secure && !is_https {
+            return;
+        }
+        if parsed.name().starts_with("__Host-") && !is_https {
+            return;
+        }
         if parsed.name().starts_with("__Secure-") && (!secure || !is_https) {
             return;
         }
@@ -246,6 +261,8 @@ impl MemoryCookieStore {
             path,
             secure,
             expires_at,
+            http_only: parsed.http_only().unwrap_or(false),
+            same_site: parsed.same_site().map(|s| format!("{s:?}")),
         });
     }
 }

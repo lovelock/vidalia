@@ -33,6 +33,7 @@ pub(crate) struct BuilderConfig {
     pub(crate) layers: Vec<Arc<dyn Middleware>>,
     pub(crate) default_middleware: bool,
     pub(crate) handler: Option<Arc<dyn Handler>>,
+    pub(crate) tls: crate::core::tls::TlsConfig,
 }
 
 impl BuilderConfig {
@@ -44,6 +45,7 @@ impl BuilderConfig {
             layers: Vec::new(),
             default_middleware: true,
             handler: None,
+            tls: crate::core::tls::TlsConfig::default(),
         }
     }
 
@@ -256,6 +258,39 @@ impl<M> Builder<M> {
         self
     }
 
+    /// Replace the client-level TLS configuration (CA roots, client
+    /// identity, backend selection).
+    pub fn tls_config(mut self, tls: crate::core::tls::TlsConfig) -> Self {
+        self.config.tls = tls;
+        self
+    }
+
+    /// Explicitly choose the TLS backend (useful when both `rustls-tls` and
+    /// `native-tls` features are enabled).
+    pub fn tls_backend(mut self, backend: crate::core::tls::TlsBackend) -> Self {
+        self.config.tls.backend = backend;
+        self
+    }
+
+    /// Add a DER-encoded CA root certificate for TLS verification.
+    pub fn tls_ca_cert_der(mut self, der: impl Into<Vec<u8>>) -> Self {
+        self.config.tls.ca_certs_der.push(der.into());
+        self
+    }
+
+    /// Configure a DER-encoded client certificate and PKCS#8 private key.
+    pub fn tls_client_identity_pkcs8(
+        mut self,
+        cert_der: impl Into<Vec<u8>>,
+        key_pkcs8_der: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.config.tls.client_identity = Some(crate::core::tls::ClientIdentityDer {
+            cert_der: cert_der.into(),
+            key_pkcs8_der: key_pkcs8_der.into(),
+        });
+        self
+    }
+
     /// Disable all built-in middleware layers (custom layers may be pushed).
     pub fn without_default_middleware(mut self) -> Self {
         self.config = self.config.without_default_middleware();
@@ -277,24 +312,32 @@ impl<M> Default for Builder<M> {
 
 impl<M> Builder<M> {
     /// Resolve the transport handler (explicit, `hyper`, or mock).
-    pub(crate) fn build_handler(config: &BuilderConfig) -> Arc<dyn Handler> {
+    ///
+    /// Returns a [`BuilderError`] when no transport feature is available or
+    /// the selected TLS configuration cannot be served by the compiled
+    /// features.
+    pub(crate) fn build_handler(
+        config: &BuilderConfig,
+    ) -> std::result::Result<Arc<dyn Handler>, BuilderError> {
         if let Some(handler) = &config.handler {
-            return handler.clone();
+            return Ok(handler.clone());
         }
         #[cfg(feature = "hyper")]
         {
-            Arc::new(crate::transport::HyperHandler::new())
+            crate::transport::HyperHandler::try_new(&config.tls)
+                .map(|handler| Arc::new(handler) as Arc<dyn Handler>)
         }
         #[cfg(all(not(feature = "hyper"), feature = "mock"))]
         {
-            return Arc::new(crate::transport::MockHandler::ok(""));
+            config.tls.resolve_backend()?;
+            return Ok(Arc::new(crate::transport::MockHandler::ok("")));
         }
         #[cfg(not(any(feature = "hyper", feature = "mock")))]
         {
             let _ = config;
-            panic!(
-                "vidalia: no transport handler is available; enable feature `hyper` or `mock`, or configure `.handler(...)`"
-            );
+            Err(BuilderError::new(
+                "no transport handler is available; enable feature `hyper` or `mock`, or configure `.handler(...)`",
+            ))
         }
     }
 

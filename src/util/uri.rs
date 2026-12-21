@@ -4,8 +4,79 @@ use url::Url;
 
 use crate::core::error::{InvalidRequest, Result};
 
+fn percent_decode(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(InvalidRequest::new(
+                    "invalid percent-encoding in URL userinfo",
+                )
+                .into());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(hi), Some(lo)) => {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                }
+                _ => {
+                    return Err(InvalidRequest::new(
+                        "invalid percent-encoding in URL userinfo",
+                    )
+                    .into());
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        InvalidRequest::new("URL userinfo is not valid UTF-8 after percent-decoding").into()
+    })
+}
+
+fn extract_userinfo(url: &mut Url) -> Result<Option<(String, String)>> {
+    let raw_user = url.username();
+    let raw_password = url.password();
+    if raw_user.is_empty() && raw_password.is_none() {
+        return Ok(None);
+    }
+    if raw_user.is_empty() {
+        return Err(InvalidRequest::new("URL userinfo is missing a username").into());
+    }
+    let username = percent_decode(raw_user)?;
+    let password = percent_decode(raw_password.unwrap_or(""))?;
+    if username.contains(':')
+        || username.chars().any(|c| c.is_control())
+        || password.chars().any(|c| c.is_control())
+    {
+        return Err(InvalidRequest::new(
+            "URL userinfo contains invalid characters (colon in username or control characters)",
+        )
+        .into());
+    }
+    url.set_username("")
+        .map_err(|_| InvalidRequest::new("failed to strip URL username"))?;
+    url.set_password(None)
+        .map_err(|_| InvalidRequest::new("failed to strip URL password"))?;
+    Ok(Some((username, password)))
+}
+
 /// Resolve a request target against an optional base URI.
-pub(crate) fn resolve_uri(base: Option<&Url>, raw: &str) -> Result<Url> {
+///
+/// URL userinfo is removed from the returned URL and returned separately so
+/// the caller can turn it into an `Authorization` header; it must never leak
+/// into the request-target or `Host` header (including forward-proxy
+/// absolute-form requests).
+pub(crate) fn resolve_uri(
+    base: Option<&Url>,
+    raw: &str,
+) -> Result<(Url, Option<(String, String)>)> {
     let absolute = Url::parse(raw);
     let mut url = match (base, absolute) {
         (_, Ok(url)) => url,
@@ -32,7 +103,8 @@ pub(crate) fn resolve_uri(base: Option<&Url>, raw: &str) -> Result<Url> {
         return Err(InvalidRequest::new("request URI is missing a host").into());
     }
     url.set_fragment(None);
-    Ok(url)
+    let userinfo = extract_userinfo(&mut url)?;
+    Ok((url, userinfo))
 }
 
 /// Parse and validate a base URI for a client builder.
@@ -55,6 +127,12 @@ pub(crate) fn parse_base_uri(raw: &str) -> Result<Url> {
         .into());
     }
     url.set_fragment(None);
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(crate::core::error::BuilderError::new(
+            "base URI must not contain userinfo; pass credentials via request URL or auth builder",
+        )
+        .into());
+    }
     Ok(url)
 }
 

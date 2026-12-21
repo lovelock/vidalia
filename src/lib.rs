@@ -54,14 +54,11 @@ pub use client::blocking::{
     TooManyRedirects,
 };
 
-#[cfg(feature = "blocking")]
 pub use core::error::{
     BodyError, BoxError, BuilderError, ConnectError, DecodeError, InvalidRequest, ProxyError,
-    RedirectErrorReason, TimeoutError, TimeoutPhase, TlsError,
+    RedirectErrorReason, Result, TimeoutError, TimeoutPhase, TlsError,
 };
-
-#[cfg(feature = "blocking")]
-pub use core::error::Result;
+pub use core::tls::{TlsBackend, TlsConfig};
 
 /// Async response alias for the blocking `Response` type.
 pub type AsyncResponse = core::Response;

@@ -4,7 +4,6 @@ pub mod async_client;
 #[cfg(feature = "blocking")]
 pub mod blocking;
 pub(crate) mod config;
-pub(crate) mod observe;
 pub(crate) mod request_builder;
 
 pub use async_client::{AsyncClient, AsyncClientBuilder, AsyncRequestBuilder};

@@ -5,6 +5,7 @@
 //! runtime while the calling thread blocks, so a blocking client is safe to
 //! use from inside another Tokio runtime.
 
+use std::error::Error as StdError;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,22 +88,38 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns true if this error represents a timeout.
+    /// Returns true if this error (or any error in its source chain) is a
+    /// timeout.
     pub fn is_timeout(&self) -> bool {
-        match self {
-            Error::Timeout(_) => true,
-            Error::Other(e) => e.downcast_ref::<TimeoutError>().is_some(),
-            _ => false,
-        }
+        matches!(self, Error::Timeout(_)) || self.is::<TimeoutError>()
     }
 
-    /// Returns true if this error represents a connection failure.
+    /// Returns true if this error (or any error in its source chain) is a
+    /// connection failure.
     pub fn is_connect(&self) -> bool {
-        match self {
-            Error::Connect(_) => true,
-            Error::Other(e) => e.downcast_ref::<ConnectError>().is_some(),
-            _ => false,
+        matches!(self, Error::Connect(_)) || self.is::<ConnectError>()
+    }
+
+    /// Returns true if this error or any error in its source chain is `E`.
+    pub fn is<E: StdError + 'static>(&self) -> bool {
+        self.downcast_ref::<E>().is_some()
+    }
+
+    /// Downcast this error or any error in its source chain to `E`.
+    pub fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
+        let mut current: Option<&(dyn StdError + 'static)> = Some(self);
+        while let Some(err) = current {
+            if let Some(found) = err.downcast_ref::<E>() {
+                return Some(found);
+            }
+            current = err.source();
         }
+        None
+    }
+
+    /// Convenience alias for [`Error::downcast_ref`].
+    pub fn source_as<E: StdError + 'static>(&self) -> Option<&E> {
+        self.downcast_ref::<E>()
     }
 
     /// The HTTP status, if this is an `HttpStatus` error.
@@ -324,7 +341,67 @@ impl std::fmt::Display for HttpStatusError {
 
 impl std::error::Error for HttpStatusError {}
 
-fn map_core_error(err: crate::core::error::Error, handle: &tokio::runtime::Handle) -> Error {
+struct CachedFailure {
+    kind: CachedFailureKind,
+    message: String,
+}
+
+enum CachedFailureKind {
+    Builder,
+    InvalidRequest,
+    Connect,
+    Timeout { phase: crate::core::error::TimeoutPhase, duration: Option<Duration> },
+    Tls,
+    Proxy,
+    Decode,
+    Body,
+    Other,
+}
+
+impl CachedFailure {
+    fn from_blocking(err: &Error) -> Self {
+        let kind = match err {
+            Error::Builder(_) => CachedFailureKind::Builder,
+            Error::InvalidRequest(_) => CachedFailureKind::InvalidRequest,
+            Error::Connect(_) => CachedFailureKind::Connect,
+            Error::Timeout(t) => CachedFailureKind::Timeout {
+                phase: t.phase(),
+                duration: t.duration(),
+            },
+            Error::Tls(_) => CachedFailureKind::Tls,
+            Error::Proxy(_) => CachedFailureKind::Proxy,
+            Error::Decode(_) => CachedFailureKind::Decode,
+            Error::Body(_) | Error::Redirect(_) | Error::HttpStatus(_) => CachedFailureKind::Body,
+            Error::Other(_) => CachedFailureKind::Other,
+        };
+        Self { kind, message: err.to_string() }
+    }
+
+    fn to_blocking(&self) -> Error {
+        let msg = self.message.clone();
+        match self.kind {
+            CachedFailureKind::Builder => Error::Builder(BuilderError::new(msg)),
+            CachedFailureKind::InvalidRequest => Error::InvalidRequest(InvalidRequest::new(msg)),
+            CachedFailureKind::Connect => Error::Connect(ConnectError::new(msg)),
+            CachedFailureKind::Timeout { phase, duration } => {
+                Error::Timeout(TimeoutError::new(phase, duration))
+            }
+            CachedFailureKind::Tls => Error::Tls(TlsError::new(msg)),
+            CachedFailureKind::Proxy => Error::Proxy(ProxyError::new(msg)),
+            CachedFailureKind::Decode => Error::Decode(DecodeError::new(msg)),
+            CachedFailureKind::Body => Error::Body(BodyError::new(msg)),
+            CachedFailureKind::Other => Error::Other(Box::new(BodyError::new(msg))),
+        }
+    }
+}
+
+struct ResponseBodyState {
+    body: Body,
+    cached_ok: Option<Bytes>,
+    cached_err: Option<CachedFailure>,
+}
+
+fn map_core_error(err: crate::core::error::Error, runtime: &Arc<BackgroundRuntime>) -> Error {
     use crate::core::error::Error as CoreError;
     match err {
         CoreError::Builder(e) => Error::Builder(e),
@@ -338,7 +415,7 @@ fn map_core_error(err: crate::core::error::Error, handle: &tokio::runtime::Handl
             let status = e.status();
             let method = e.method().clone();
             let uri = e.uri().clone();
-            let response = Response::from_core(e.into_response(), handle.clone());
+            let response = Response::from_core(e.into_response(), runtime.clone());
             Error::HttpStatus(HttpStatusError {
                 status,
                 method,
@@ -352,7 +429,7 @@ fn map_core_error(err: crate::core::error::Error, handle: &tokio::runtime::Handl
     }
 }
 
-fn map_builder_error(err: crate::core::error::Error) -> Error {
+fn map_builder_error(err: crate::core::error::Error, runtime: &Arc<BackgroundRuntime>) -> Error {
     use crate::core::error::Error as CoreError;
     match err {
         CoreError::Builder(e) => Error::Builder(e),
@@ -370,7 +447,7 @@ fn map_builder_error(err: crate::core::error::Error) -> Error {
             let method = e.method().clone();
             let uri = e.uri().clone();
             let resp = e.into_response();
-            let response = Response::from_core(resp, tokio::runtime::Handle::current());
+            let response = Response::from_core(resp, runtime.clone());
             Error::HttpStatus(HttpStatusError {
                 status,
                 method,
@@ -572,7 +649,7 @@ impl Default for Client {
 impl Builder<SyncMode> {
     /// Build the blocking client and start its background runtime.
     pub fn build(self) -> std::result::Result<Client, BuilderError> {
-        let handler = Self::build_handler(&self.config);
+        let handler = Self::build_handler(&self.config)?;
         let stack = Self::build_stack(&self.config, handler.clone());
         let runtime = BackgroundRuntime::new()?;
         Ok(Client {
@@ -594,20 +671,24 @@ pub struct Response {
     headers: HeaderMap,
     extensions: Extensions,
     version: Version,
-    body: Mutex<Body>,
-    handle: tokio::runtime::Handle,
+    body: Arc<tokio::sync::Mutex<ResponseBodyState>>,
+    runtime: Arc<BackgroundRuntime>,
 }
 
 impl Response {
-    fn from_core(response: CoreResponse, handle: tokio::runtime::Handle) -> Self {
+    fn from_core(response: CoreResponse, runtime: Arc<BackgroundRuntime>) -> Self {
         let (status, headers, body, extensions, version) = response.into_parts();
         Self {
             status,
             headers,
             extensions,
             version,
-            body: Mutex::new(body),
-            handle,
+            body: Arc::new(tokio::sync::Mutex::new(ResponseBodyState {
+                body,
+                cached_ok: None,
+                cached_err: None,
+            })),
+            runtime,
         }
     }
 
@@ -638,34 +719,55 @@ impl Response {
 
     /// The response body (replaced by `Empty` while a read is in progress).
     pub fn body_mut(&mut self) -> &mut Body {
-        self.body.get_mut().unwrap_or_else(|e| e.into_inner())
+        &mut Arc::get_mut(&mut self.body)
+            .expect("response body state has unique owner")
+            .get_mut()
+            .body
     }
 
     /// Consume the response and return its body.
     pub fn into_body(self) -> Body {
-        self.body.into_inner().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Read the whole response body into bytes. The bytes are kept in memory
-    /// so repeated calls return the same data.
-    pub fn bytes(&self) -> Result<Bytes> {
-        let body = {
-            let mut guard = self.body.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *guard, Body::Empty)
-        };
-        let result = run_on(&self.handle, body.collect());
-        match result {
-            Ok(bytes) => {
-                let mut guard = self.body.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Body::Bytes(bytes.clone());
-                Ok(bytes)
-            }
-            Err(err) => {
-                let mut guard = self.body.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Body::Empty;
-                Err(map_core_error(err, &self.handle))
+        match Arc::try_unwrap(self.body) {
+            Ok(mutex) => mutex.into_inner().body,
+            Err(arc) => {
+                let mut state = arc.try_lock().ok().map(|mut g| {
+                    std::mem::replace(&mut g.body, Body::Empty)
+                });
+                state.take().unwrap_or(Body::Empty)
             }
         }
+    }
+
+    /// Read the whole response body into bytes. Successful bytes and failures
+    /// are cached and serialized so repeated/concurrent calls return the same
+    /// result; a failed read never turns into an empty success.
+    pub fn bytes(&self) -> Result<Bytes> {
+        let state = self.body.clone();
+        let runtime = self.runtime.clone();
+        let runtime_task = runtime.clone();
+        runtime.run(async move {
+            let mut guard = state.lock().await;
+            if let Some(bytes) = &guard.cached_ok {
+                return Ok(bytes.clone());
+            }
+            if let Some(failure) = &guard.cached_err {
+                return Err(failure.to_blocking());
+            }
+            let body = std::mem::replace(&mut guard.body, Body::empty());
+            let result = body.collect().await;
+            match result {
+                Ok(bytes) => {
+                    guard.cached_ok = Some(bytes.clone());
+                    guard.body = Body::Bytes(bytes.clone());
+                    Ok(bytes)
+                }
+                Err(err) => {
+                    let blocking = map_core_error(err, &runtime_task);
+                    guard.cached_err = Some(CachedFailure::from_blocking(&blocking));
+                    Err(blocking)
+                }
+            }
+        })
     }
 
     /// Read the whole body, collecting chunks into an in-memory buffer.
@@ -696,11 +798,19 @@ impl Response {
         })
     }
 
-    /// Convert the body into a synchronous reader.
+    /// Convert the body into a synchronous reader. The reader keeps its own
+    /// reference to the background runtime so it remains usable after the
+    /// client is dropped.
     pub fn into_reader(self) -> SyncBodyReader {
-        let body = self.body.into_inner().unwrap_or_else(|e| e.into_inner());
+        let body = match Arc::try_unwrap(self.body) {
+            Ok(mutex) => mutex.into_inner().body,
+            Err(arc) => {
+                let mut guard = arc.blocking_lock();
+                std::mem::replace(&mut guard.body, Body::Empty)
+            }
+        };
         SyncBodyReader {
-            handle: self.handle,
+            runtime: self.runtime,
             stream: Some(body.into_stream()),
             current: Bytes::new(),
             done: false,
@@ -732,7 +842,7 @@ impl std::fmt::Debug for Response {
 
 /// Synchronous reader adaptor returned by [`Response::into_reader`].
 pub struct SyncBodyReader {
-    handle: tokio::runtime::Handle,
+    runtime: Arc<BackgroundRuntime>,
     stream: Option<crate::core::body::BoxStream<'static, crate::core::error::Result<Bytes>>>,
     current: Bytes,
     done: bool,
@@ -761,7 +871,7 @@ impl Read for SyncBodyReader {
                 }
             };
             use futures_util::StreamExt;
-            let (stream, next) = run_on(&self.handle, async move {
+            let (stream, next) = run_on(&self.runtime.handle, async move {
                 let mut stream = stream;
                 let next = stream.next().await;
                 (stream, next)
@@ -803,7 +913,7 @@ impl RequestBuilder {
         self.spec = self
             .spec
             .header(name, value)
-            .map_err(map_builder_error)?;
+            .map_err(|e| map_builder_error(e, &self.client.runtime))?;
         Ok(self)
     }
 
@@ -828,7 +938,7 @@ impl RequestBuilder {
     /// Serialize `value` as JSON body.
     #[cfg(feature = "json")]
     pub fn json<T: serde::Serialize + ?Sized>(mut self, value: &T) -> Result<Self> {
-        self.spec = self.spec.json(value).map_err(map_builder_error)?;
+        self.spec = self.spec.json(value).map_err(|e| map_builder_error(e, &self.client.runtime))?;
         Ok(self)
     }
 
@@ -964,11 +1074,11 @@ impl RequestBuilder {
 
     /// Execute the request on the client's background runtime.
     pub fn send(self) -> Result<Response> {
-        let handle = self.client.runtime.handle.clone();
+        let runtime = self.client.runtime.clone();
         let config = self.client.config.clone();
         let stack = self.client.stack.clone();
         let spec = self.spec;
-        let result = self.client.runtime.run(async move {
+        let result = runtime.run(async move {
             let (req, opts) = spec.build(&config).await?;
             let sink = opts.sink.clone();
             let mut response = stack.execute(req, opts).await?;
@@ -979,8 +1089,8 @@ impl RequestBuilder {
             Ok(response)
         });
         match result {
-            Ok(response) => Ok(Response::from_core(response, handle)),
-            Err(err) => Err(map_core_error(err, &handle)),
+            Ok(response) => Ok(Response::from_core(response, runtime)),
+            Err(err) => Err(map_core_error(err, &runtime)),
         }
     }
 }

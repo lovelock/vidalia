@@ -9,6 +9,7 @@ pub mod options;
 pub mod request;
 pub mod response;
 pub mod stack;
+pub mod tls;
 
 pub use body::{Body, BoxBody, BoxStream};
 pub use error::{
@@ -23,3 +24,4 @@ pub use options::{
 pub use request::Request;
 pub use response::Response;
 pub use stack::{handler_fn, middleware_fn, Handler, Middleware, Next, Stack};
+pub use tls::{TlsBackend, TlsConfig};
