@@ -19,7 +19,7 @@
 
 - 不照搬 Guzzle 的 PHP API 名称和数组式 options。
 - 不提供 `tower::Service` 兼容层。
-- 不把阻塞 API 做成“在线程里偷偷调异步用户代码”；同步与异步只在客户端门面分叉。
+- 不把阻塞 API 做成每层方法内部临时 `block_on` 异步调用；同步与异步只在客户端门面分叉，同步门面由调用线程驱动请求与响应体。
 - 暂不支持单请求临时插入中间件；用派生客户端（`with_middleware`）或请求扩展控制已有中间件。
 
 ## 2. 层次架构
@@ -317,10 +317,11 @@ if let Some(resp) = err.response() {
 
 同步客户端内部实现：
 
-- `blocking::Client` 拥有一个后台线程，运行私有的单线程 Tokio runtime；请求执行和响应体读取都通过 channel 派发到该 runtime。
-- 因此同步 API 不会把 `async`/`.await` 暴露给调用方，也不会因为调用方处于别的 async runtime 中而 panic（代价是会阻塞调用线程，这是预期行为）。
-- 阻塞 `Response`：`status()`、`headers()`、`extensions()`、`bytes()?`、`text()?`、`json::<T>()?`、`into_reader() -> impl Read`（流式读）、`copy_to(&mut impl Write)?`。响应体读取方法会使用创建它的客户端 runtime。
-- 用 `tokio::runtime::Handle`/内部 channel 实现；`Client` 是 `Send + Sync`，克隆共享底层 runtime 和连接池。
+- `blocking::Client` 拥有一个后台线程，运行私有的单线程 Tokio runtime；该 runtime 负责驱动传输 I/O 与定时器任务（hyper 连接任务、DNS/连接建立、定时器唤醒等），不再通过 channel 承接每次同步请求的调用。
+- 调用线程通过 `tokio::runtime::Handle::enter()` 进入该 runtime 上下文，并用自定义 `ThreadWaker`（`thread::park`/`unpark`）直接 poll 请求构造（含 `buffer_body`）、中间件栈/handler future、sink 写入与响应体读取。这样每个同步请求没有额外的跨线程 channel 派发往返，多个同步调用线程可以并行执行各自的请求 future，同时仍具备 Tokio 定时器/IO 上下文（例如响应体超时使用的 `sleep_until` 以及用户 handler/中间件中的 Tokio 原语）。
+- 因此同步 API 不会把 `async`/`.await` 暴露给调用方，也不会因为调用方处于别的 async runtime 中而 panic（代价是会阻塞调用线程，这是预期行为；在业务 async runtime 内调用时同样会占用当前线程直到完成）。
+- 阻塞 `Response`：`status()`、`headers()`、`extensions()`、`bytes()?`、`text()?`、`json::<T>()?`、`into_reader() -> impl Read`（流式读）、`copy_to(&mut impl Write)?`。响应体读取在调用线程 poll，并进入创建它的客户端 runtime handle；`Response`/`SyncBodyReader` 持有 runtime 的 `Arc`，drop `Client` 后仍可读取。`Response::bytes()` 的缓存/错误重放语义保持不变。
+- `Client` 是 `Send + Sync`，克隆共享底层 runtime 和连接池。
 
 ### 4.2 异步门面
 
@@ -336,7 +337,7 @@ let resp = client.get("users/1").send().await?;
 let text = resp.text().await?;
 ```
 
-异步 API 需要 Tokio runtime 上下文（hyper/tokio 的要求），本库不做 runtime 无关抽象。同步门面负责屏蔽这一点。
+异步 API 需要 Tokio runtime 上下文（hyper/tokio 的要求），本库不做 runtime 无关抽象。同步门面在调用线程进入私有 runtime handle 后驱动请求与响应体，从而屏蔽这一点。
 
 同步与异步共享同一套 builder 配置逻辑、中间件栈和执行核心；只有 `send()` 的返回形式和响应体读取方式不同。
 
@@ -585,7 +586,7 @@ http-client/
 │   ├── client/
 │   │   ├── mod.rs
 │   │   ├── config.rs           # 同步/异步共享的 builder 配置
-│   │   ├── blocking.rs         # blocking::Client、RequestBuilder、Response（Background runtime）
+│   │   ├── blocking.rs         # blocking::Client、RequestBuilder、Response（调用线程执行 + 后台 I/O runtime）
 │   │   ├── async_client.rs     # AsyncClient、AsyncRequestBuilder
 │   │   └── request_builder.rs  # 共享的请求构造逻辑
 │   ├── middleware/
@@ -626,7 +627,7 @@ Rust 模块就是文件/目录；先单 crate + features，模块边界保持清
 1. **阶段 1：核心管道 + 双门面（Mock 可跑）**
    - 核心类型：Request/Response/Body/Options/Error/Extensions。
    - Handler/Middleware/Next/middleware_fn、栈装配、默认中间件配置（先用占位/空实现）。
-   - `MockHandler`、阻塞门面（后台 runtime + blocking Response）、异步门面、RequestBuilder 常用方法。
+   - `MockHandler`、阻塞门面（调用线程执行 + 后台 I/O runtime + blocking Response）、异步门面、RequestBuilder 常用方法。
    - 洋葱顺序、短路、零拷贝 move、错误包装、`http_errors` 真实行为；对应单元测试全部通过。
 2. **阶段 2：hyper 传输**
    - HTTP/1.1 连接池、流式 body、超时（connect/总超时/body 包装）、on_stats、progress、sink 收尾、请求级配置键缓存、base URI/headers 合并。
@@ -642,7 +643,7 @@ Rust 模块就是文件/目录；先单 crate + features，模块边界保持清
 
 已定：
 
-- 同步默认，中间件只写一套 async；同步门面在后台线程跑私有 Tokio runtime。
+- 同步默认，中间件只写一套 async；同步门面由调用线程进入私有 Tokio runtime handle 驱动请求与响应体，后台线程的 runtime 负责 I/O 与定时器。
 - 不用 tower；核心 API 为 `Middleware` trait + 闭包 helper + `Next` 无生命周期。
 - 内置中间件全部通过公开 trait 实现；默认层序如上；业务层默认在 retry/redirect/cookies 之内、decompress 之外。
 - 每次请求/重试/重定向的配置为 `Options`（Checkable typed bag），业务上下文/元数据走 `Request`/`Response` extensions。
