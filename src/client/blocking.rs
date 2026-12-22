@@ -1343,3 +1343,74 @@ fn _keep_imports(_: &Url, _: &str) {
         std::any::type_name::<Decompress>(),
     );
 }
+
+#[cfg(test)]
+mod round7_unit_tests {
+    use super::*;
+    use std::error::Error as StdError;
+
+    fn chain_texts(error: &(dyn StdError + 'static)) -> Vec<String> {
+        let mut texts = Vec::new();
+        let mut current = error.source();
+        let mut hops = 0usize;
+        while let Some(node) = current {
+            hops += 1;
+            assert!(hops <= 16, "source chain cycle or excessive depth");
+            texts.push(node.to_string());
+            current = node.source();
+        }
+        for pair in texts.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "duplicate adjacent source texts: {texts:?}"
+            );
+        }
+        texts
+    }
+
+    fn assert_io_source(err: &Error, expected_message: &str) {
+        assert_eq!(err.to_string(), expected_message);
+        assert!(err.is::<std::io::Error>());
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .expect("original io::Error must remain downcastable");
+        assert_eq!(io.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(io.to_string(), "r7-cached-io-source");
+        assert_eq!(
+            chain_texts(err),
+            vec![expected_message.to_string(), "r7-cached-io-source".to_string()]
+        );
+    }
+
+    #[test]
+    fn r7_cached_connect_failure_preserves_shared_io_source_without_duplicates() {
+        let message =
+            "HTTP/2 connection failed before server preface: r7-cached-io-source";
+        let err = Error::Connect(ConnectError::with_source(
+            message,
+            SharedSource::new(Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "r7-cached-io-source",
+            ))),
+        ));
+        assert_io_source(&err, message);
+
+        let cached = CachedFailure::from_blocking_owned(err);
+        let first = cached.to_blocking();
+        assert_io_source(&first, message);
+        let repeated = cached.to_blocking();
+        assert_io_source(&repeated, message);
+
+        let core = cached.to_core_error();
+        assert!(core.is::<std::io::Error>());
+        let io = core
+            .downcast_ref::<std::io::Error>()
+            .expect("core error must expose the shared io source");
+        assert_eq!(io.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(core.to_string(), message);
+        assert_eq!(
+            chain_texts(&core),
+            vec![message.to_string(), "r7-cached-io-source".to_string()]
+        );
+    }
+}

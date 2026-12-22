@@ -21,6 +21,8 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::rt::TokioIo;
 
 use crate::core::body::Body;
+#[cfg(feature = "http2")]
+use crate::core::error::SharedSource;
 use crate::core::error::{
     BodyError, BuilderError, ConnectError, Error, ProxyError, Result, TimeoutError, TimeoutPhase,
     TlsError,
@@ -1010,11 +1012,11 @@ impl HyperHandler {
                 // real failure instead of waiting for a deadline.
                 let conn_preface = preface.clone();
                 let conn_task = tokio::spawn(async move {
-                    let result = conn.await;
-                    match &result {
+                    match conn.await {
                         Ok(()) => conn_preface.mark_if_pending(PrefaceOutcome::Closed),
-                        Err(e) => conn_preface
-                            .mark_if_pending(PrefaceOutcome::ConnectionFailed(e.to_string())),
+                        Err(e) => conn_preface.mark_if_pending(PrefaceOutcome::ConnectionFailed {
+                            source: SharedSource::new(Box::new(e)),
+                        }),
                     }
                 });
                 let mut conn_guard = ConnTaskGuard::new(conn_task);
@@ -1411,11 +1413,12 @@ enum PrefaceOutcome {
     Ready,
     Closed,
     Io {
-        kind: std::io::ErrorKind,
-        message: String,
+        source: SharedSource,
     },
     Invalid(String),
-    ConnectionFailed(String),
+    ConnectionFailed {
+        source: SharedSource,
+    },
 }
 
 #[cfg(feature = "http2")]
@@ -1559,16 +1562,23 @@ fn preface_outcome_result(outcome: PrefaceOutcome) -> Result<()> {
         PrefaceOutcome::Closed => Err(Error::Connect(ConnectError::new(
             "connection closed before HTTP/2 server initial SETTINGS frame",
         ))),
-        PrefaceOutcome::Io { kind, message } => Err(Error::Connect(ConnectError::with_source(
-            format!("failed to read HTTP/2 server preface: {message}"),
-            std::io::Error::new(kind, message),
-        ))),
+        PrefaceOutcome::Io { source } => {
+            let message = source.to_string();
+            Err(Error::Connect(ConnectError::with_source(
+                format!("failed to read HTTP/2 server preface: {message}"),
+                source,
+            )))
+        }
         PrefaceOutcome::Invalid(reason) => Err(Error::Connect(ConnectError::new(format!(
             "invalid HTTP/2 server preface: {reason}"
         )))),
-        PrefaceOutcome::ConnectionFailed(message) => Err(Error::Connect(ConnectError::new(format!(
-            "HTTP/2 connection failed before server preface: {message}"
-        )))),
+        PrefaceOutcome::ConnectionFailed { source } => {
+            let message = source.to_string();
+            Err(Error::Connect(ConnectError::with_source(
+                format!("HTTP/2 connection failed before server preface: {message}"),
+                source,
+            )))
+        }
     }
 }
 
@@ -1624,10 +1634,10 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstReadNotify<S
             }
             Poll::Ready(Err(e)) => {
                 let kind = e.kind();
-                let message = e.to_string();
+                let source = SharedSource::new(Box::new(e));
                 this.preface
-                    .mark_if_pending(PrefaceOutcome::Io { kind, message });
-                Poll::Ready(Err(e))
+                    .mark_if_pending(PrefaceOutcome::Io { source: source.clone() });
+                Poll::Ready(Err(std::io::Error::new(kind, source)))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -2825,5 +2835,142 @@ mod round3_unit_tests {
             state.buffer
         );
         drop(state);
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn r7_preface_outcome_errors_preserve_original_sources() {
+        use std::error::Error as StdError;
+        use tokio::io::{AsyncRead as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+        struct FailingRead;
+        impl tokio::io::AsyncRead for FailingRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "r7-original-read-error",
+                )))
+            }
+        }
+
+        fn chain_texts(error: &(dyn StdError + 'static)) -> Vec<String> {
+            let mut texts = Vec::new();
+            let mut current = error.source();
+            let mut hops = 0usize;
+            while let Some(node) = current {
+                hops += 1;
+                assert!(hops <= 16, "source chain cycle or excessive depth");
+                texts.push(node.to_string());
+                current = node.source();
+            }
+            for pair in texts.windows(2) {
+                assert_ne!(
+                    pair[0], pair[1],
+                    "duplicate adjacent source texts: {texts:?}"
+                );
+            }
+            texts
+        }
+
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SharedSource>();
+
+        // Re-wrapping a SharedSource must not leave two adjacent source nodes
+        // with identical Display text.
+        let shared = SharedSource::new(Box::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "r7-flattened-source",
+        )));
+        let nested = SharedSource::new(Box::new(shared));
+        assert!(
+            nested.as_error().downcast_ref::<std::io::Error>().is_some(),
+            "nested SharedSource must keep the original concrete error"
+        );
+        assert!(
+            nested.as_error().downcast_ref::<SharedSource>().is_none(),
+            "nested SharedSource must be flattened"
+        );
+
+        // A stream read error observed by the preface watcher must preserve
+        // the original std::io::Error (kind, message and downcast) as the
+        // connection error's source.
+        let (mut notify, preface) = FirstReadNotify::new(FailingRead);
+        let mut data = [0u8; 8];
+        let mut buf = tokio::io::ReadBuf::new(&mut data);
+        let poll_err = std::future::poll_fn(|cx| Pin::new(&mut notify).poll_read(cx, &mut buf))
+            .await
+            .expect_err("inner read error must propagate");
+        assert_eq!(poll_err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(poll_err.to_string().contains("r7-original-read-error"));
+
+        let err = preface
+            .wait()
+            .await
+            .expect_err("preface read error must fail readiness");
+        assert!(err.is::<std::io::Error>());
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .expect("original io::Error must remain downcastable");
+        assert_eq!(io.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(io.to_string().contains("r7-original-read-error"));
+        let texts = chain_texts(&err);
+        assert_eq!(texts.len(), 2, "unexpected io source chain: {texts:?}");
+        assert!(texts[0].contains("failed to read HTTP/2 server preface"));
+        assert_eq!(texts[1], "r7-original-read-error");
+
+        // An actual hyper connection-task failure must likewise retain the
+        // concrete hyper::Error as source.
+        let (client, mut server) = tokio::io::duplex(256);
+        let (sender, conn): (
+            hyper::client::conn::http2::SendRequest<HyperBody>,
+            _,
+        ) = hyper::client::conn::http2::Builder::new(tokio_executor())
+            .handshake(TokioIo::new(client))
+            .await
+            .expect("HTTP/2 handshake completes before server preface");
+        let server_task = tokio::spawn(async move {
+            let mut discard = [0u8; 256];
+            let _ = server.read(&mut discard).await;
+            // Valid empty SETTINGS followed by an illegal DATA frame on
+            // stream 0; hyper must fail the connection.
+            let _ = server.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+            let _ = server
+                .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, b'x'])
+                .await;
+            let _ = server.shutdown().await;
+        });
+        let hyper_err = tokio::time::timeout(Duration::from_secs(2), conn)
+            .await
+            .expect("connection task should finish")
+            .expect_err("malformed HTTP/2 frame must fail the connection");
+        server_task.abort();
+        assert!(!hyper_err.to_string().is_empty());
+        let expected_hyper_text = hyper_err.to_string();
+        let err = preface_outcome_result(PrefaceOutcome::ConnectionFailed {
+            source: SharedSource::new(Box::new(hyper_err)),
+        })
+        .expect_err("connection failure must fail readiness");
+        assert!(
+            err.is::<hyper::Error>(),
+            "original hyper::Error must remain downcastable: {err:?}"
+        );
+        assert_eq!(
+            err.downcast_ref::<hyper::Error>()
+                .expect("hyper::Error present")
+                .to_string(),
+            expected_hyper_text
+        );
+        let texts = chain_texts(&err);
+        assert!(
+            texts.len() >= 2,
+            "missing connection failure source chain: {texts:?}"
+        );
+        assert!(texts[0].contains("HTTP/2 connection failed before server preface"));
+        assert_eq!(texts[1], expected_hyper_text);
+        drop(sender);
     }
 }

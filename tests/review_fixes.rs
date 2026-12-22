@@ -1958,6 +1958,7 @@ mod network_tests {
 
     #[cfg(feature = "http2")]
     async fn spawn_h2_wait_origin(
+        stall_connections: usize,
         wait_for_headers: bool,
     ) -> (
         std::net::SocketAddr,
@@ -1978,13 +1979,13 @@ mod network_tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                counter.fetch_add(1, Ordering::SeqCst);
+                let index = counter.fetch_add(1, Ordering::SeqCst);
                 let ready_tx = ready_tx.clone();
                 let closed_tx = closed_tx.clone();
                 tokio::spawn(async move {
                     let mut received = Vec::new();
                     let mut tmp = [0u8; 1024];
-                    // Wait for the client's HTTP/2 preface so the request is
+                    // Wait for the client's HTTP/2 preface so the connection is
                     // definitely past TLS/connect and in the manual path.
                     loop {
                         match stream.read(&mut tmp).await {
@@ -1995,31 +1996,59 @@ mod network_tests {
                             break;
                         }
                     }
-                    if wait_for_headers {
-                        if stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.is_err() {
-                            return;
-                        }
-                        if stream.flush().await.is_err() {
-                            return;
-                        }
-                        while !client_sent_h2_headers(&received) {
-                            match stream.read(&mut tmp).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => received.extend_from_slice(&tmp[..n]),
+                    if index < stall_connections {
+                        if wait_for_headers {
+                            if stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.is_err() {
+                                return;
+                            }
+                            if stream.flush().await.is_err() {
+                                return;
+                            }
+                            while !client_sent_h2_headers(&received) {
+                                match stream.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => received.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                        } else {
+                            // Incomplete SETTINGS header: connection is not ready.
+                            if stream.write_all(&[0, 0]).await.is_err() {
+                                return;
+                            }
+                            if stream.flush().await.is_err() {
+                                return;
                             }
                         }
-                    } else {
-                        // Incomplete SETTINGS header: connection is not ready.
-                        if stream.write_all(&[0, 0]).await.is_err() {
-                            return;
-                        }
-                        if stream.flush().await.is_err() {
-                            return;
+                        let _ = ready_tx.send(());
+                        wait_for_eof(&mut stream).await;
+                        let _ = closed_tx.send(());
+                        return;
+                    }
+
+                    // Subsequent connections answer one normal request: an
+                    // empty SETTINGS frame, then :status 200 with body "ok"
+                    // once the client's request HEADERS arrive.
+                    if stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.is_err() {
+                        return;
+                    }
+                    if stream.flush().await.is_err() {
+                        return;
+                    }
+                    while !client_sent_h2_headers(&received) {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => received.extend_from_slice(&tmp[..n]),
                         }
                     }
-                    let _ = ready_tx.send(());
-                    wait_for_eof(&mut stream).await;
-                    let _ = closed_tx.send(());
+                    let response: &[u8] = &[
+                        0, 0, 0, 4, 1, 0, 0, 0, 0, // SETTINGS ACK
+                        0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88, // HEADERS END_HEADERS stream 1
+                        0, 0, 2, 0, 1, 0, 0, 0, 1, b'o', b'k', // DATA END_STREAM
+                    ];
+                    let _ = stream.write_all(response).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = stream.shutdown().await;
                 });
             }
         });
@@ -2030,7 +2059,8 @@ mod network_tests {
     #[tokio::test]
     async fn r6_1_cancelled_send_closes_h2_connections_without_pool_residue() {
         // Cancel while waiting for the initial SETTINGS frame (readiness).
-        let (addr, mut ready, mut closed, accepts, server) = spawn_h2_wait_origin(false).await;
+        let (addr, mut ready, mut closed, accepts, server) =
+            spawn_h2_wait_origin(3, false).await;
         let client = h2_prior_client(Some(Duration::from_secs(2)), None);
         for i in 0..3 {
             expect_cancel_pending(
@@ -2045,11 +2075,27 @@ mod network_tests {
             3,
             "cancelled connections must not be pooled and reused"
         );
+        // A normal request on the same client after three cancelled connects
+        // must open one fresh connection rather than taking a stale pooled
+        // sender or reusing a cancelled connection.
+        let response = client
+            .get(format!("http://{}/after-cancelled-readiness", addr))
+            .send()
+            .await
+            .expect("normal request after cancelled connections must succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.expect("response body"), "ok");
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "normal request must establish exactly one fresh connection"
+        );
         server.abort();
 
         // Cancel while waiting for response headers after the connection was
         // established (complete server SETTINGS, client HEADERS sent).
-        let (addr, mut ready, mut closed, accepts, server) = spawn_h2_wait_origin(true).await;
+        let (addr, mut ready, mut closed, accepts, server) =
+            spawn_h2_wait_origin(1, true).await;
         let client = h2_prior_client(Some(Duration::from_secs(2)), None);
         expect_cancel_pending(
             client.get(format!("http://{}/cancel-headers", addr)).send(),
@@ -2058,6 +2104,18 @@ mod network_tests {
         .await;
         expect_server_closed(&mut closed).await;
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let response = client
+            .get(format!("http://{}/after-cancelled-headers", addr))
+            .send()
+            .await
+            .expect("normal request after cancelled response wait must succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.expect("response body"), "ok");
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "normal request must establish exactly one fresh connection"
+        );
         server.abort();
     }
 

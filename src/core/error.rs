@@ -20,6 +20,15 @@ pub(crate) struct SharedSource(Arc<dyn StdError + Send + Sync>);
 impl SharedSource {
     #[cfg_attr(not(feature = "blocking"), allow(dead_code))]
     pub(crate) fn new(error: BoxError) -> Self {
+        // Re-wrapping a shared source (for example when a blocking cached
+        // failure captures a core error whose source is already a
+        // `SharedSource`) would leave two adjacent source nodes with the same
+        // Display text after one layer is unwrapped. Keep a single wrapper
+        // around the original concrete error instead.
+        let raw: &(dyn StdError + 'static) = &*error;
+        if let Some(shared) = raw.downcast_ref::<SharedSource>() {
+            return shared.clone();
+        }
         Self(Arc::from(error))
     }
 
