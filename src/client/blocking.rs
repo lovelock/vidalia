@@ -1,15 +1,19 @@
 //! Blocking facade (enabled by the default `blocking` feature).
 //!
-//! Each [`Client`] owns a background thread running a single-threaded Tokio
-//! runtime. Requests and response-body operations are executed on that
-//! runtime while the calling thread blocks, so a blocking client is safe to
-//! use from inside another Tokio runtime.
+//! Each [`Client`] owns a private background thread running a single-threaded
+//! Tokio runtime that drives transport I/O and timers. The calling thread polls
+//! request preparation, the middleware stack and response-body collection
+//! directly while entering the runtime handle, so a blocking client is safe to
+//! use from inside another Tokio runtime without per-request channel roundtrips.
 
 use std::error::Error as StdError;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,8 +27,8 @@ pub type ClientBuilder = Builder<SyncMode>;
 use crate::client::request_builder::RequestSpec;
 use crate::core::body::Body;
 use crate::core::error::{
-    BodyError, BoxError, BuilderError, ConnectError, DecodeError, InvalidRequest, ProxyError,
-    unwrap_shared_source, RedirectErrorReason, SharedSource, TimeoutError, TlsError,
+    unwrap_shared_source, BodyError, BoxError, BuilderError, ConnectError, DecodeError,
+    InvalidRequest, ProxyError, RedirectErrorReason, SharedSource, TimeoutError, TlsError,
     TooManyRedirects as CoreTooManyRedirects,
 };
 use crate::core::options::{
@@ -34,8 +38,6 @@ use crate::core::options::{
 use crate::core::request::Request as CoreRequest;
 use crate::core::response::Response as CoreResponse;
 use crate::core::stack::{Handler, Middleware, Stack};
-use crate::util::QueryPairs;
-use crate::middleware::HttpErrors;
 #[cfg(feature = "cookies")]
 use crate::middleware::Cookies;
 #[cfg(any(
@@ -46,10 +48,12 @@ use crate::middleware::Cookies;
     feature = "zstd"
 ))]
 use crate::middleware::Decompress;
+use crate::middleware::HttpErrors;
 #[cfg(feature = "redirect")]
 use crate::middleware::Redirect;
 #[cfg(feature = "retry")]
 use crate::middleware::Retry;
+use crate::util::QueryPairs;
 
 // Re-exported middleware types are used by `Builder::build_stack`; keep these
 // imports from becoming warnings in configurations lacking a feature.
@@ -359,7 +363,10 @@ enum CachedFailureKind {
     Builder,
     InvalidRequest,
     Connect,
-    Timeout { phase: crate::core::error::TimeoutPhase, duration: Option<Duration> },
+    Timeout {
+        phase: crate::core::error::TimeoutPhase,
+        duration: Option<Duration>,
+    },
     Tls,
     Proxy,
     Decode,
@@ -463,12 +470,10 @@ impl CachedFailure {
                 Some(source) => ConnectError::with_source(msg, source),
                 None => ConnectError::new(msg),
             }),
-            CachedFailureKind::Timeout { phase, duration } => {
-                Error::Timeout(match source {
-                    Some(source) => TimeoutError::with_source(phase, duration, source),
-                    None => TimeoutError::new(phase, duration),
-                })
-            }
+            CachedFailureKind::Timeout { phase, duration } => Error::Timeout(match source {
+                Some(source) => TimeoutError::with_source(phase, duration, source),
+                None => TimeoutError::new(phase, duration),
+            }),
             CachedFailureKind::Tls => Error::Tls(match source {
                 Some(source) => TlsError::with_source(msg, source),
                 None => TlsError::new(msg),
@@ -509,12 +514,10 @@ impl CachedFailure {
                 Some(source) => ConnectError::with_source(msg, source),
                 None => ConnectError::new(msg),
             }),
-            CachedFailureKind::Timeout { phase, duration } => {
-                CoreError::Timeout(match source {
-                    Some(source) => TimeoutError::with_source(phase, duration, source),
-                    None => TimeoutError::new(phase, duration),
-                })
-            }
+            CachedFailureKind::Timeout { phase, duration } => CoreError::Timeout(match source {
+                Some(source) => TimeoutError::with_source(phase, duration, source),
+                None => TimeoutError::new(phase, duration),
+            }),
             CachedFailureKind::Tls => CoreError::Tls(match source {
                 Some(source) => TlsError::with_source(msg, source),
                 None => TlsError::new(msg),
@@ -616,20 +619,47 @@ fn map_builder_error(err: crate::core::error::Error, runtime: &Arc<BackgroundRun
     }
 }
 
-fn run_on<F>(handle: &tokio::runtime::Handle, fut: F) -> F::Output
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let (tx, rx) = mpsc::sync_channel(1);
-    handle.spawn(async move {
-        let out = fut.await;
-        let _ = tx.send(out);
-    });
-    rx.recv()
-        .unwrap_or_else(|_| panic!("vidalia blocking runtime task failed or runtime stopped"))
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
+thread_local! {
+    static CALLER_WAKER: Waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+}
+
+/// Poll a future directly on the calling thread while keeping the blocking
+/// client's private runtime registered as the active Tokio context. This
+/// mirrors reqwest's blocking execution model: request futures are driven on
+/// the caller thread (bounded by the caller's concurrency), while the private
+/// runtime thread only drives I/O, timers and transport tasks. Timers and
+/// runtime-aware streams inside the pipeline still work because the runtime
+/// handle is entered for the duration of the poll.
+fn wait_on_caller<F: Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
+    let _entered = handle.enter();
+    let waker = CALLER_WAKER.with(Waker::clone);
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+/// Private I/O driver runtime used by the blocking client.
+///
+/// Request futures and body collection are polled on the caller thread via
+/// [`wait_on_caller`]; this runtime only drives the I/O and timer tasks the
+/// transport spawned.
 struct BackgroundRuntime {
     handle: tokio::runtime::Handle,
     shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -657,25 +687,15 @@ impl BackgroundRuntime {
                     let _ = shutdown_rx.await;
                 });
             })
-            .map_err(|e| {
-                BuilderError::with_source("failed to spawn blocking runtime thread", e)
-            })?;
-        let handle = ready_rx.recv().map_err(|_| {
-            BuilderError::new("failed to start blocking runtime thread")
-        })?;
+            .map_err(|e| BuilderError::with_source("failed to spawn blocking runtime thread", e))?;
+        let handle = ready_rx
+            .recv()
+            .map_err(|_| BuilderError::new("failed to start blocking runtime thread"))?;
         Ok(Arc::new(Self {
             handle,
             shutdown: Mutex::new(Some(shutdown_tx)),
             stopped: AtomicBool::new(false),
         }))
-    }
-
-    fn run<F>(&self, fut: F) -> F::Output
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        run_on(&self.handle, fut)
     }
 }
 
@@ -829,7 +849,7 @@ pub struct Response {
     headers: HeaderMap,
     extensions: Extensions,
     version: Version,
-    body: Arc<tokio::sync::Mutex<ResponseBodyState>>,
+    body: Arc<Mutex<ResponseBodyState>>,
     runtime: Arc<BackgroundRuntime>,
 }
 
@@ -841,7 +861,7 @@ impl Response {
             headers,
             extensions,
             version,
-            body: Arc::new(tokio::sync::Mutex::new(ResponseBodyState {
+            body: Arc::new(Mutex::new(ResponseBodyState {
                 body,
                 cached_ok: None,
                 cached_err: None,
@@ -880,6 +900,7 @@ impl Response {
         &mut Arc::get_mut(&mut self.body)
             .expect("response body state has unique owner")
             .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
             .body
     }
 
@@ -887,11 +908,11 @@ impl Response {
     pub fn into_body(self) -> Body {
         match Arc::try_unwrap(self.body) {
             Ok(mutex) => {
-                let mut state = mutex.into_inner();
+                let mut state = mutex.into_inner().unwrap_or_else(|e| e.into_inner());
                 take_state_body(&mut state)
             }
             Err(arc) => {
-                let mut guard = arc.blocking_lock();
+                let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
                 take_state_body(&mut guard)
             }
         }
@@ -901,35 +922,30 @@ impl Response {
     /// are cached and serialized so repeated/concurrent calls return the same
     /// result; a failed read never turns into an empty success.
     pub fn bytes(&self) -> Result<Bytes> {
-        let state = self.body.clone();
-        let runtime = self.runtime.clone();
-        let runtime_task = runtime.clone();
-        runtime.run(async move {
-            let mut guard = state.lock().await;
-            if let Some(bytes) = &guard.cached_ok {
-                return Ok(bytes.clone());
+        let mut guard = self.body.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = &guard.cached_ok {
+            return Ok(bytes.clone());
+        }
+        if let Some(failure) = &guard.cached_err {
+            return Err(failure.to_blocking());
+        }
+        let body = std::mem::replace(&mut guard.body, Body::empty());
+        let result = wait_on_caller(&self.runtime.handle, body.collect());
+        match result {
+            Ok(bytes) => {
+                guard.cached_ok = Some(bytes.clone());
+                guard.body = Body::Bytes(bytes.clone());
+                Ok(bytes)
             }
-            if let Some(failure) = &guard.cached_err {
-                return Err(failure.to_blocking());
+            Err(err) => {
+                let blocking = map_core_error(err, &self.runtime);
+                let failure = CachedFailure::from_blocking_owned(blocking);
+                let first = failure.to_blocking();
+                guard.body = error_body(&failure);
+                guard.cached_err = Some(failure);
+                Err(first)
             }
-            let body = std::mem::replace(&mut guard.body, Body::empty());
-            let result = body.collect().await;
-            match result {
-                Ok(bytes) => {
-                    guard.cached_ok = Some(bytes.clone());
-                    guard.body = Body::Bytes(bytes.clone());
-                    Ok(bytes)
-                }
-                Err(err) => {
-                    let blocking = map_core_error(err, &runtime_task);
-                    let failure = CachedFailure::from_blocking_owned(blocking);
-                    let first = failure.to_blocking();
-                    guard.body = error_body(&failure);
-                    guard.cached_err = Some(failure);
-                    Err(first)
-                }
-            }
-        })
+        }
     }
 
     /// Read the whole body, collecting chunks into an in-memory buffer.
@@ -966,11 +982,11 @@ impl Response {
     pub fn into_reader(self) -> SyncBodyReader {
         let body = match Arc::try_unwrap(self.body) {
             Ok(mutex) => {
-                let mut state = mutex.into_inner();
+                let mut state = mutex.into_inner().unwrap_or_else(|e| e.into_inner());
                 take_state_body(&mut state)
             }
             Err(arc) => {
-                let mut guard = arc.blocking_lock();
+                let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
                 take_state_body(&mut guard)
             }
         };
@@ -985,12 +1001,9 @@ impl Response {
     /// Write the complete body into `writer`.
     pub fn copy_to<W: Write>(&self, writer: &mut W) -> Result<u64> {
         let bytes = self.bytes()?;
-        writer.write_all(&bytes).map_err(|e| {
-            Error::Body(BodyError::with_source(
-                "failed to write response body",
-                e,
-            ))
-        })?;
+        writer
+            .write_all(&bytes)
+            .map_err(|e| Error::Body(BodyError::with_source("failed to write response body", e)))?;
         Ok(bytes.len() as u64)
     }
 }
@@ -1088,7 +1101,7 @@ impl Read for SyncBodyReader {
                 }
             };
             use futures_util::StreamExt;
-            let (stream, next) = run_on(&self.runtime.handle, async move {
+            let (stream, next) = wait_on_caller(&self.runtime.handle, async {
                 let mut stream = stream;
                 let next = stream.next().await;
                 (stream, next)
@@ -1122,11 +1135,7 @@ pub struct RequestBuilder {
 
 impl RequestBuilder {
     /// Append a header (validated immediately, Guzzle style).
-    pub fn header(
-        mut self,
-        name: impl AsRef<str>,
-        value: impl AsRef<str>,
-    ) -> Result<Self> {
+    pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Result<Self> {
         self.spec = self
             .spec
             .header(name, value)
@@ -1155,7 +1164,10 @@ impl RequestBuilder {
     /// Serialize `value` as JSON body.
     #[cfg(feature = "json")]
     pub fn json<T: serde::Serialize + ?Sized>(mut self, value: &T) -> Result<Self> {
-        self.spec = self.spec.json(value).map_err(|e| map_builder_error(e, &self.client.runtime))?;
+        self.spec = self
+            .spec
+            .json(value)
+            .map_err(|e| map_builder_error(e, &self.client.runtime))?;
         Ok(self)
     }
 
@@ -1170,9 +1182,7 @@ impl RequestBuilder {
     pub fn multipart(mut self, multipart: crate::multipart::Multipart) -> Self {
         let content_type = format!("multipart/form-data; boundary={}", multipart.boundary());
         let bytes = multipart.into_body();
-        self.spec = self
-            .spec
-            .body(Body::from_bytes(bytes));
+        self.spec = self.spec.body(Body::from_bytes(bytes));
         self.spec.headers_mut().insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_str(&content_type)
@@ -1289,14 +1299,16 @@ impl RequestBuilder {
         self
     }
 
-    /// Execute the request on the client's background runtime.
+    /// Execute the request, polling the middleware stack on the calling thread
+    /// while the private runtime drives I/O and timers.
     pub fn send(self) -> Result<Response> {
         let runtime = self.client.runtime.clone();
         let config = self.client.config.clone();
         let stack = self.client.stack.clone();
         let spec = self.spec;
-        let result = runtime.run(async move {
-            let (req, opts) = spec.build(&config).await?;
+        let (req, opts) = wait_on_caller(&runtime.handle, spec.build(&config))
+            .map_err(|err| map_core_error(err, &runtime))?;
+        let result = wait_on_caller(&runtime.handle, async move {
             let sink = opts.sink.clone();
             let mut response = stack.execute(req, opts).await?;
             if let Some(sink) = sink {
@@ -1378,14 +1390,16 @@ mod round7_unit_tests {
         assert_eq!(io.to_string(), "r7-cached-io-source");
         assert_eq!(
             chain_texts(err),
-            vec![expected_message.to_string(), "r7-cached-io-source".to_string()]
+            vec![
+                expected_message.to_string(),
+                "r7-cached-io-source".to_string()
+            ]
         );
     }
 
     #[test]
     fn r7_cached_connect_failure_preserves_shared_io_source_without_duplicates() {
-        let message =
-            "HTTP/2 connection failed before server preface: r7-cached-io-source";
+        let message = "HTTP/2 connection failed before server preface: r7-cached-io-source";
         let err = Error::Connect(ConnectError::with_source(
             message,
             SharedSource::new(Box::new(std::io::Error::new(

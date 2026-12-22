@@ -72,8 +72,9 @@ impl std::fmt::Display for CoreIoError {
 impl std::error::Error for CoreIoError {}
 
 fn extract_core_error(err: &std::io::Error) -> Option<Error> {
-    let mut current: Option<&(dyn std::error::Error + 'static)> =
-        err.get_ref().map(|e| e as &(dyn std::error::Error + 'static));
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
     while let Some(source) = current {
         if let Some(wrapped) = source.downcast_ref::<CoreIoError>() {
             if let Some(core) = wrapped
@@ -95,33 +96,30 @@ fn extract_core_error(err: &std::io::Error) -> Option<Error> {
 fn reader_to_stream(
     reader: Box<dyn AsyncRead + Unpin + Send>,
 ) -> BoxStream<'static, Result<Bytes>> {
-    Box::pin(stream::unfold(
-        Some(reader),
-        |state| async move {
-            let mut reader = state?;
-            let mut buf = BytesMut::with_capacity(16 * 1024);
-            match reader.read_buf(&mut buf).await {
-                Ok(0) => None,
-                Ok(n) => {
-                    buf.truncate(n);
-                    Some((Ok(buf.freeze()), Some(reader)))
-                }
-                Err(err) => {
-                    if let Some(core) = extract_core_error(&err) {
-                        Some((Err(core), None))
-                    } else {
-                        Some((
-                            Err(Error::Decode(DecodeError::with_source(
-                                "failed to decode response body",
-                                err,
-                            ))),
-                            None,
-                        ))
-                    }
+    Box::pin(stream::unfold(Some(reader), |state| async move {
+        let mut reader = state?;
+        let mut buf = BytesMut::with_capacity(16 * 1024);
+        match reader.read_buf(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(buf.freeze()), Some(reader)))
+            }
+            Err(err) => {
+                if let Some(core) = extract_core_error(&err) {
+                    Some((Err(core), None))
+                } else {
+                    Some((
+                        Err(Error::Decode(DecodeError::with_source(
+                            "failed to decode response body",
+                            err,
+                        ))),
+                        None,
+                    ))
                 }
             }
-        },
-    ))
+        }
+    }))
 }
 
 #[cfg(feature = "deflate")]
@@ -385,8 +383,12 @@ fn body_known_empty(body: &Body) -> bool {
 impl Middleware for Decompress {
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response> {
         let is_head = req.method() == Method::HEAD;
-        let mut resp = next.run(req, opts.clone()).await?;
-        if !opts.decompress {
+        let decompress = opts.decompress;
+        let mut resp = next.run(req, opts).await?;
+        if !decompress {
+            return Ok(resp);
+        }
+        if resp.headers().get(CONTENT_ENCODING).is_none() {
             return Ok(resp);
         }
         let Some(codecs) = parse_encodings(&resp) else {

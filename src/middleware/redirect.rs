@@ -15,7 +15,7 @@ use crate::core::options::Options;
 use crate::core::request::Request;
 use crate::core::response::Response;
 use crate::core::stack::{Middleware, Next};
-use crate::middleware::http_errors::FinalRequestSlot;
+use crate::middleware::http_errors::FinalRequestInfo;
 use crate::util::headers::insert_basic_auth;
 use crate::util::uri::extract_userinfo;
 
@@ -116,16 +116,13 @@ fn invalid_location(max_hops: usize, location: Option<String>) -> crate::core::e
 }
 
 fn resolve_location(
-    current: &Uri,
+    base: &Url,
     location: &str,
     max_hops: usize,
 ) -> Result<(Url, Option<(String, String)>)> {
-    let base = Url::parse(&current.to_string()).map_err(|_| {
-        invalid_location(max_hops, Some(location.to_string()))
-    })?;
-    let mut next = base.join(location).map_err(|_| {
-        invalid_location(max_hops, Some(location.to_string()))
-    })?;
+    let mut next = base
+        .join(location)
+        .map_err(|_| invalid_location(max_hops, Some(location.to_string())))?;
     if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
         return Err(invalid_location(max_hops, Some(location.to_string())));
     }
@@ -140,7 +137,8 @@ fn resolve_location(
 
 fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
-        && a.host_str().map(|h| h.eq_ignore_ascii_case(b.host_str().unwrap_or("")))
+        && a.host_str()
+            .map(|h| h.eq_ignore_ascii_case(b.host_str().unwrap_or("")))
             == Some(true)
         && a.port_or_known_default() == b.port_or_known_default()
 }
@@ -199,14 +197,15 @@ impl Middleware for Redirect {
             return next.run(req, opts).await;
         }
 
+        let follow_https_only = opts.redirect.follow_https_only_enabled();
         let max_hops = opts.redirect.max_hops_limit();
+        let http_errors_enabled = req.http_errors_enabled();
         let mut current = req;
         let mut hops: Vec<RedirectHop> = Vec::new();
 
         loop {
             let (method, uri, headers, body, extensions, version) = current.into_parts();
             let replay_body = body.try_clone();
-            let current_url = Url::parse(&uri.to_string());
             let sent = Request::from_parts(
                 method.clone(),
                 uri.clone(),
@@ -228,8 +227,12 @@ impl Middleware for Redirect {
 
             let Some(location) = location else {
                 let mut resp = resp;
-                if let Some(slot) = extensions.get::<FinalRequestSlot>() {
-                    slot.set(method.clone(), uri.clone());
+                let status = resp.status();
+                if http_errors_enabled && (status.is_client_error() || status.is_server_error()) {
+                    resp.extensions_mut().insert(FinalRequestInfo {
+                        method: method.clone(),
+                        uri: uri.clone(),
+                    });
                 }
                 if !hops.is_empty() {
                     resp.extensions_mut()
@@ -242,15 +245,11 @@ impl Middleware for Redirect {
                 return Err(TooManyRedirects::new(max_hops).into());
             }
 
-            let (next_url, next_userinfo) = resolve_location(&uri, &location, max_hops)?;
-            let current_url = current_url.map_err(|_| {
-                invalid_location(max_hops, Some(location.clone()))
-            })?;
+            let current_url = Url::parse(&uri.to_string())
+                .map_err(|_| invalid_location(max_hops, Some(location.clone())))?;
+            let (next_url, next_userinfo) = resolve_location(&current_url, &location, max_hops)?;
 
-            if opts.redirect.follow_https_only_enabled()
-                && current_url.scheme() == "https"
-                && next_url.scheme() == "http"
-            {
+            if follow_https_only && current_url.scheme() == "https" && next_url.scheme() == "http" {
                 return Err(TooManyRedirects::with_reason(
                     max_hops,
                     RedirectErrorReason::HttpsDowngrade,
@@ -312,7 +311,7 @@ impl Middleware for Redirect {
                 method: next_method.clone(),
             });
 
-            current = Request::from_parts(
+            let mut next_request = Request::from_parts(
                 next_method,
                 next_uri,
                 next_headers,
@@ -320,6 +319,8 @@ impl Middleware for Redirect {
                 extensions,
                 version,
             );
+            next_request.set_http_errors_enabled(http_errors_enabled);
+            current = next_request;
         }
     }
 }

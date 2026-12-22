@@ -16,6 +16,11 @@ pub struct Request {
     body: Body,
     extensions: Extensions,
     version: Version,
+    // Internal flag indicating that the outermost `HttpErrors` middleware is
+    // active for this request and needs the final request method/URI if the
+    // response becomes an HTTP status error. This avoids allocating a shared
+    // request-scoped slot on every successful request.
+    pub(crate) http_errors_enabled: bool,
 }
 
 impl Request {
@@ -28,6 +33,7 @@ impl Request {
             body: Body::Empty,
             extensions: Extensions::new(),
             version: Version::HTTP_11,
+            http_errors_enabled: false,
         }
     }
 
@@ -47,7 +53,21 @@ impl Request {
             body,
             extensions,
             version,
+            http_errors_enabled: false,
         }
+    }
+
+    /// Record that the outermost `HttpErrors` middleware is tracking the
+    /// final request method/URI for this request.
+    #[cfg_attr(not(feature = "redirect"), allow(dead_code))]
+    pub(crate) fn set_http_errors_enabled(&mut self, enabled: bool) {
+        self.http_errors_enabled = enabled;
+    }
+
+    /// Whether `HttpErrors` is active for this request.
+    #[cfg_attr(not(feature = "redirect"), allow(dead_code))]
+    pub(crate) fn http_errors_enabled(&self) -> bool {
+        self.http_errors_enabled
     }
 
     /// Consume the request into its parts.
@@ -152,6 +172,7 @@ impl Request {
             body: self.body.try_clone()?,
             extensions: self.extensions.clone(),
             version: self.version,
+            http_errors_enabled: self.http_errors_enabled,
         })
     }
 

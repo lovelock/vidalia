@@ -54,6 +54,7 @@ HttpErrors → Retry → Redirect → Cookies → [用户 .push 的中间件，�
 
 ```rust
 use std::time::Duration;
+use vidalia::header;
 use vidalia::Client;
 
 fn main() -> Result<(), vidalia::Error> {
@@ -63,7 +64,7 @@ fn main() -> Result<(), vidalia::Error> {
 
     let response = client
         .get("https://example.com/")
-        .header("accept", "application/json")?
+        .header(header::ACCEPT, "application/json")?
         .send()?;
 
     println!("status: {}", response.status());
@@ -122,6 +123,21 @@ fn main() -> Result<(), vidalia::Error> {
 ```
 
 也可以用 `push_fn(|req, opts, next| async move { ... })` 或 middleware 的 `middleware_fn` 写闭包中间件。
+
+### Header 常量
+
+`vidalia::header` 重导出 `http::header` 的标准常量（`CONTENT_TYPE`、`ACCEPT`、`AUTHORIZATION`、`COOKIE`、`SET_COOKIE`、`LOCATION`、`USER_AGENT` 等），并额外提供常用自定义头的 `HeaderName` 常量：`X_REQUEST_ID`、`X_CORRELATION_ID`、`X_API_KEY`、`X_IDEMPOTENCY_KEY`、`X_FORWARDED_FOR`、`X_FORWARDED_HOST`、`X_FORWARDED_PROTO`、`X_REAL_IP`。`default_header`、请求 builder 的 `header` 以及 `headers().get()` 都可直接使用这些常量，无需手写字符串。
+
+```rust
+use vidalia::header;
+
+let response = client
+    .get("/items")
+    .header(header::ACCEPT, "application/json")?
+    .header(header::X_REQUEST_ID, "req-42")?
+    .send()?;
+let content_type = response.headers().get(header::CONTENT_TYPE);
+```
 
 ### 使用 MockHandler 离线测试
 
@@ -182,7 +198,9 @@ fn main() -> Result<(), vidalia::Error> {
 - 设置 `proxy`、`connect_timeout` 或 `on_stats` 时不会逐请求强制新建连接：HTTP/1.1 与 HTTP/2 sender 通过内部手动连接池按 `(scheme, host, port, proxy, verify_tls, http_version)` 复用，仅当池中连接已关闭/过期时才重新建连。新的 HTTP/2 连接只在首个请求成功收到响应后才放入池中，握手/请求失败不会留下不可用的 sender。手动池最多保留 16 个 key、每个 key 最多 4 个空闲 sender；空闲超过 60 秒的 sender 在后续 `take`/`put` 时清理（无后台定时任务），空 key 与超限 key 按最近使用时间淘汰。`on_stats` 与 `progress` 在池化请求/响应体上统计，不破坏 `Content-Length` 等 framing（不会因进度包装退化为 chunked）。
 - 响应体包装保留 `HttpBody::is_end_stream` / `size_hint`：空响应体（204/304/HEAD、`Content-Length: 0` 或直接 `Body::Empty`）即使调用方不读取 body 直接 drop，也会立即归还手动池中的连接。相反，由新建 HTTP/1.1 连接（直连、TLS 或经代理的手动路径）承载的非空响应体若未读完就随响应一起 drop，连接会被保守地中止并关闭底层 socket，不会归还连接池，避免半读连接被后续请求复用；完整读完响应体后才归还 sender，读取 body 出错则丢弃该连接。`on_stats` 会在响应体读取完成、出错或响应提前 drop 时收尾一次，并记录真实的连接建立耗时 `connect_time`。
 - 阻塞门面 `Response` 的 `bytes()` 在失败后缓存可重放的错误（保留 `source` 链与内层已知错误类型：重复/并发调用仍可用 `is_timeout`/`is_connect`/`is::<E>()`/`downcast_ref::<E>()` 判别；标准 `std::error::Error::source()` 链上的 `downcast_ref` 也能访问原始内层错误对象，内部 `SharedSource` 包装在标准 `source()` 链中被透明跳过，不产生重复展示文本节点），重复/并发调用返回同一错误；失败后 `into_body()`/`into_reader()` 重放错误流而不是返回空 body；`SyncBodyReader::read` 返回的 `io::Error` 保留错误 kind（超时为 `TimedOut`、连接失败为 `ConnectionAborted`、其他为 `Other`）及完整 source 链与嵌套类型。Response 持有 runtime 的 `Arc`，drop `Client` 后仍可读取。降级约定：`CoreError::HttpStatus(HttpStatusError)` 内含非 `Sync` 的 `Response`/流式 body，无法作为 `Box<dyn Error + Send + Sync>` 的 source 对象保留；`io_error_from_core` 将其降级为 `BodyError`（消息包含状态码与文本），其 status/method/uri 仍可从消息读取，标准 source 链中可 downcast 到 `BodyError` 而非 `HttpStatusError`。
-- 重定向的 `HttpStatusError` 记录最终请求（含重定向后的）method/uri；最终请求信息通过请求作用域的 `FinalRequestSlot` 传给 `HttpErrors`，不写入响应 extensions，因此 `http_errors(false)` 或自定义栈（如只挂 `Redirect` 不挂 `HttpErrors`）都不会残留内部扩展；重定向 `Location` 的 userinfo 仅在调用方未显式设置 `Authorization` 时才转为 Basic。
+- 阻塞门面的请求准备、中间件栈执行与响应体读取直接由调用线程驱动（期间进入私有 runtime handle 以保留 Tokio 定时器/IO 上下文），私有后台线程只负责驱动传输 I/O 与定时器任务；多个同步调用线程因此并行执行各自的请求 future，不再把一个 client 的所有请求串行派发到后台 runtime。`Response` 与 `SyncBodyReader` 仍持有 runtime 的 `Arc`，drop `Client` 后仍可读取。
+- 中间件热路径避免了对所有请求做无关工作：`HttpErrors` 只在启用时克隆 method/uri 并通过请求内部标志标记，不再逐请求创建 `Arc<Mutex<...>>` 槽位；`Redirect` 只在真正收到可跟随的 `Location` 时才解析 URL，并把最终请求信息以内部扩展仅附加在启用错误转换的错误响应上，由 `HttpErrors` 在包装 `HttpStatusError` 前移除；`Decompress` 不逐请求克隆 `Options` 且无 `Content-Encoding` 时直接放行；`Stack` 用单个共享 `Chain` 并以空层快速路径执行。
+- 重定向的 `HttpStatusError` 记录最终请求（含重定向后的）method/uri；最终请求信息通过请求作用域的 `http_errors_enabled` 内部标志与仅错误响应使用的 `FinalRequestInfo` 传给 `HttpErrors`，不会在正常响应或自定义栈响应上残留内部扩展，因此 `http_errors(false)` 或自定义栈（如只挂 `Redirect` 不挂 `HttpErrors`）都不会泄漏内部扩展；重定向 `Location` 的 userinfo 仅在调用方未显式设置 `Authorization` 时才转为 Basic。
 
 ```rust
 use vidalia::{Client, ProxyConfig};
@@ -196,16 +214,24 @@ fn main() -> Result<(), vidalia::Error> {
 }
 ```
 
-完整用法见 `examples/` 与 `tests/proxy.rs`。
+完整用法见 `examples/`（共享的最小本地 server 在 `examples/support/mod.rs`）与 `tests/proxy.rs`。
 
 ## Examples / Tests / Benchmarks
 
 ```bash
-# 示例（examples/sync.rs、async.rs、custom_middleware.rs、mock.rs）
+# 示例（全部不访问外网；除 mock 外都会在 127.0.0.1:0 启动 examples/support/mod.rs 内置的最小 HTTP/1.1 server，并走真实 hyper 传输）
 cargo run --example sync
 cargo run --example async
 cargo run --example custom_middleware
 cargo run --example mock --features mock  # mock 示例在默认 features 下也可运行（回退为闭包 handler）
+
+# 功能示例（真实 TCP 请求本地 server，逐项打印并断言结果）
+cargo run --example request_builder  # base_uri/header 常量/query/bearer+basic/json/form/body/extension/每请求覆盖项
+cargo run --example onion            # 自定义 Middleware + push_fn：洋葱顺序与短路（http_errors(false) 观察 401，短路不触达 server）
+cargo run --example pipeline         # 503 retry → 302 redirect → Set-Cookie 自动回带
+cargo run --example streaming        # Body::from_stream 分块上传（chunked）+ into_reader 流式下载 + chunked 响应
+cargo run --example multipart --features multipart
+cargo run --example decompress       # 默认栈流式 gzip 解码；decompress(false) 读取原始压缩体与响应头
 
 # 测试
 cargo test
@@ -222,7 +248,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo check --examples
 ```
 
-测试覆盖洋葱顺序与短路、重试、重定向、http_errors、流式解压（zlib/raw deflate、空体、错误传播）、Cookie、History、代理（HTTP 转发 + CONNECT 隧道 + 大响应头/407）、同步/异步门面、TLS 配置与计数分配器零拷贝回归门禁（`tests/alloc.rs`）。
+测试覆盖洋葱顺序与短路、重试、重定向、http_errors、流式解压（zlib/raw deflate、空体、错误传播）、Cookie、History、代理（HTTP 转发 + CONNECT 隧道 + 大响应头/407）、同步/异步门面、TLS 配置、纯 `std::net` 最小本地 HTTP/1.1 server 上的真实 TCP 端到端往返（`tests/local_server_e2e.rs`）与计数分配器零拷贝回归门禁（`tests/alloc.rs`）。
 
 ### 默认 features 与 `--all-features` 的测试覆盖
 
@@ -230,10 +256,11 @@ cargo check --examples
   - `tests/alloc.rs`（1 条，计数分配器零拷贝门禁）
   - `tests/mvp.rs`（默认 18 条；按已启用 feature 运行 MVP/管线/解压/重试/重定向/Cookie 用例）
   - `tests/pipeline.rs`（11 条；已改为使用测试内本地 handler，不再依赖 `mock` feature）
+  - `tests/local_server_e2e.rs`（5 条；纯 `std::net::TcpListener` 最小本地 HTTP/1.1 server 绑定 `127.0.0.1:0`，真实 TCP 上验证阻塞/异步门面、builder 的 query/header/Bearer/Basic/JSON/form、chunked 流式上传下载、重试/重定向/Cookie/`http_errors` 与 gzip 流式解码，全程不依赖闭包 handler 或外网）
   - `tests/review_fixes.rs`（默认 51 条；覆盖默认可运行的 H1/H2/M1–M10、L1–L5、第二轮 R1–R10、第三轮 R12/R1b/R12b/R13(非 proxy)/R15/R16、第四轮 HTTP/2 慢响应头/新连接成功后才入池/标准 source 链与 reader 错误、第五轮完整服务端初始 `SETTINGS` 就绪解析、EOF/读错误/连接任务退出即时唤醒、1 字节停顿仍走 `connect_timeout`、非法前缀快速失败、按字节分片 `SETTINGS`、HTTPS+ALPN h2 正常/延迟响应、`SharedSource` 展示去重与 `HttpStatus` 降级约定回归，以及第六轮请求 future 取消时 H1/H2/TLS 连接任务中止关 socket、无池残留与无 source 类型化阻塞错误不伪造 source 链回归，TLS 相关走默认 rustls 后端；`mock`/`proxy`/`history`/`native-tls`/无 TLS 专属用例按 cfg 跳过）
   - lib 单元测试（4 条：手动连接池空闲/容量限制回归、`FirstReadNotify` 零容量读不误判 EOF 与就绪后读旁路解析器回归、preface `Io`/`ConnectionFailed` 保留原始 `std::io::Error`/`hyper::Error` source 且嵌套 `SharedSource` 去重回归、阻塞错误缓存保留共享 io source 且 source 链无重复回归；`proxy` 专属的响应头边界单测在默认构建中按 cfg 跳过）
   - doc tests（1 条）
   - `tests/proxy.rs` 在默认构建中按 `proxy` feature 门控为 0 条。
-  - 合计 **86 条**（库内单测 4 + 集成测试 81 + 文档测试 1）。
-- **`cargo test --all-features`** 额外覆盖：lib 单元测试（5 条：连接池限制 + 64 KiB 代理响应头严格边界 + `FirstReadNotify` 零容量读/就绪后旁路回归 + preface source 保留/去重回归 + 阻塞缓存共享 source 回归）、`tests/mvp.rs`（20 条，含 history 等）、`tests/pipeline.rs`（12 条，含 history）、`tests/proxy.rs`（15 条：HTTP absolute-form、CONNECT 隧道、407→`Error::Proxy`、userinfo 去泄漏、重定向 Location userinfo、IPv6、`http:443` Host、总超时/connect_timeout 阶段、大代理响应头、前向代理与 CONNECT 隧道错误 `source` 保留等）、`tests/review_fixes.rs`（54 条，额外启用 native-tls CA/后端选择/客户端证书、手动池化复用/空 body 归还/新 HTTP/2 连接首个请求成功后才入池、慢响应头只受总超时约束、同源重定向 userinfo 不覆盖显式 Authorization、自定义栈无扩展残留、缓存错误保留嵌套类型与标准 source 链、reader io::Error kind/source 保留、TLS source 保留、第五轮 HTTP/2 `SETTINGS` 就绪/异常前缀/分片与 `SharedSource`/`HttpStatus` 降级回归、第六轮取消关连接（含代理与 TLS）与无 source 类型化错误回归、第七轮取消后同一客户端正常请求建立新连接且无陈旧池化 sender 残留回归等）以及 `tests/alloc.rs`（1 条）与 doc tests（1 条）。
-  - 合计 **108 条**（库内单测 5 + 集成测试 102 + 文档测试 1）。
+  - 合计 **91 条**（库内单测 4 + 集成测试 86 + 文档测试 1）。
+- **`cargo test --all-features`** 额外覆盖：lib 单元测试（5 条：连接池限制 + 64 KiB 代理响应头严格边界 + `FirstReadNotify` 零容量读/就绪后旁路回归 + preface source 保留/去重回归 + 阻塞缓存共享 source 回归）、`tests/mvp.rs`（20 条，含 history 等）、`tests/pipeline.rs`（12 条，含 history）、`tests/proxy.rs`（15 条：HTTP absolute-form、CONNECT 隧道、407→`Error::Proxy`、userinfo 去泄漏、重定向 Location userinfo、IPv6、`http:443` Host、总超时/connect_timeout 阶段、大代理响应头、前向代理与 CONNECT 隧道错误 `source` 保留等）、`tests/local_server_e2e.rs`（5 条，额外在该真实本地 server 用例中验证 multipart 上传）与 `tests/review_fixes.rs`（54 条，额外启用 native-tls CA/后端选择/客户端证书、手动池化复用/空 body 归还/新 HTTP/2 连接首个请求成功后才入池、慢响应头只受总超时约束、同源重定向 userinfo 不覆盖显式 Authorization、自定义栈无扩展残留、缓存错误保留嵌套类型与标准 source 链、reader io::Error kind/source 保留、TLS source 保留、第五轮 HTTP/2 `SETTINGS` 就绪/异常前缀/分片与 `SharedSource`/`HttpStatus` 降级回归、第六轮取消关连接（含代理与 TLS）与无 source 类型化错误回归、第七轮取消后同一客户端正常请求建立新连接且无陈旧池化 sender 残留回归等）以及 `tests/alloc.rs`（1 条）与 doc tests（1 条）。
+  - 合计 **113 条**（库内单测 5 + 集成测试 107 + 文档测试 1）。

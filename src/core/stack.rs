@@ -26,30 +26,32 @@ pub trait Middleware: Send + Sync + 'static {
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response>;
 }
 
+struct Chain {
+    layers: Box<[Arc<dyn Middleware>]>,
+    handler: Arc<dyn Handler>,
+}
+
 /// The remaining inner layers and terminal handler.
 ///
 /// `Next` is cloneable and `'static`: it can be moved into spawned futures and
 /// invoked multiple times (retries, redirects, request hedging).
 #[derive(Clone)]
 pub struct Next {
-    layers: Arc<[Arc<dyn Middleware>]>,
+    chain: Arc<Chain>,
     index: usize,
-    handler: Arc<dyn Handler>,
 }
 
 impl Next {
     /// Invoke the next layer, or the terminal handler if none remain.
     pub async fn run(&self, req: Request, opts: Options) -> Result<Response> {
-        match self.layers.get(self.index).cloned() {
-            Some(layer) => {
-                let next = Next {
-                    layers: self.layers.clone(),
-                    index: self.index + 1,
-                    handler: self.handler.clone(),
-                };
-                layer.handle(req, opts, next).await
-            }
-            None => self.handler.handle(req, opts).await,
+        if let Some(layer) = self.chain.layers.get(self.index) {
+            let next = Next {
+                chain: Arc::clone(&self.chain),
+                index: self.index + 1,
+            };
+            layer.handle(req, opts, next).await
+        } else {
+            self.chain.handler.handle(req, opts).await
         }
     }
 }
@@ -58,7 +60,10 @@ impl fmt::Debug for Next {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Next")
             .field("index", &self.index)
-            .field("remaining_layers", &self.layers.len().saturating_sub(self.index))
+            .field(
+                "remaining_layers",
+                &self.chain.layers.len().saturating_sub(self.index),
+            )
             .finish()
     }
 }
@@ -67,25 +72,28 @@ impl fmt::Debug for Next {
 /// terminal handler.
 #[derive(Clone)]
 pub struct Stack {
-    layers: Arc<[Arc<dyn Middleware>]>,
-    handler: Arc<dyn Handler>,
+    chain: Arc<Chain>,
 }
 
 impl Stack {
     /// Assemble a stack. Layers are ordered outermost first.
     pub fn new(layers: Vec<Arc<dyn Middleware>>, handler: Arc<dyn Handler>) -> Self {
         Self {
-            layers: layers.into(),
-            handler,
+            chain: Arc::new(Chain {
+                layers: layers.into_boxed_slice(),
+                handler,
+            }),
         }
     }
 
     /// Run a request through the whole stack.
     pub async fn execute(&self, req: Request, opts: Options) -> Result<Response> {
+        if self.chain.layers.is_empty() {
+            return self.chain.handler.handle(req, opts).await;
+        }
         let first = Next {
-            layers: self.layers.clone(),
+            chain: Arc::clone(&self.chain),
             index: 0,
-            handler: self.handler.clone(),
         };
         first.run(req, opts).await
     }
@@ -94,20 +102,20 @@ impl Stack {
     /// existing layers (still outside the handler), or at `position`.
     #[allow(dead_code)]
     pub(crate) fn layers(&self) -> &[Arc<dyn Middleware>] {
-        &self.layers
+        &self.chain.layers
     }
 
     /// The terminal handler.
     #[allow(dead_code)]
     pub(crate) fn handler(&self) -> &Arc<dyn Handler> {
-        &self.handler
+        &self.chain.handler
     }
 }
 
 impl fmt::Debug for Stack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stack")
-            .field("layers", &self.layers.len())
+            .field("layers", &self.chain.layers.len())
             .finish()
     }
 }
