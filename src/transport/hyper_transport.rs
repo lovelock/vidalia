@@ -926,42 +926,83 @@ impl HyperHandler {
         if use_h2 {
             #[cfg(feature = "http2")]
             {
-                let (stream, first_read) = FirstReadNotify::new(stream);
+                let (stream, preface) = FirstReadNotify::new(stream);
                 let handshake = hyper::client::conn::http2::Builder::new(tokio_executor())
                     .handshake(TokioIo::new(stream));
-                let (mut sender, conn) = with_connect_stage_deadline(
+                let (mut sender, conn) = match with_connect_stage_deadline(
                     handshake,
                     total_deadline,
                     opts,
                     connect_deadline,
                 )
-                .await?
-                .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
+                .await
+                {
+                    Ok(Ok(parts)) => parts,
+                    Ok(Err(e)) => return Err(map_manual_exchange_error(e, forward_proxy)),
+                    Err(err) => return Err(err),
+                };
+                // The connection task drives the stream and is the only reader
+                // until the initial SETTINGS frame is observed. If it exits or
+                // fails before readiness, wake the waiter immediately with the
+                // real failure instead of waiting for a deadline.
+                let conn_preface = preface.clone();
+                let conn_task = tokio::spawn(async move {
+                    let result = conn.await;
+                    match &result {
+                        Ok(()) => conn_preface.mark_if_pending(PrefaceOutcome::Closed),
+                        Err(e) => conn_preface
+                            .mark_if_pending(PrefaceOutcome::ConnectionFailed(e.to_string())),
+                    }
+                    result
                 });
                 // `handshake` only writes the client preface and `ready()` is
                 // immediately true; HTTP/2 connection establishment completes
-                // when the server's initial connection preface/SETTINGS
-                // arrives and is read by the connection task. Bound that read
-                // by the connect-stage deadline, but keep the subsequent
-                // response-head wait under the total timeout only.
-                with_connect_stage_deadline(
-                    first_read.notified(),
+                // when the server's complete initial SETTINGS frame has been
+                // received (the connection task polls the stream concurrently).
+                // Bound that wait by the connect-stage deadline, and return
+                // EOF/read/connection errors immediately. The subsequent
+                // response-head wait is not part of connection establishment:
+                // only the total timeout bounds it. The connection is put into
+                // the pool only after the first request succeeded, so a failed
+                // handshake/send never leaves an unusable sender behind.
+                let readiness = match with_connect_stage_deadline(
+                    preface.wait(),
                     total_deadline,
                     opts,
                     connect_deadline,
                 )
-                .await?;
-                // Waiting for response headers is not part of connection
-                // establishment: only the total timeout bounds it. The
-                // connection is put into the pool only after the first
-                // request succeeded, so a failed handshake/send never leaves
-                // an unusable sender behind for later requests.
-                let result =
-                    with_total_deadline(sender.send_request(prepared), total_deadline, opts)
-                        .await?;
-                let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+                .await
+                {
+                    Ok(readiness) => readiness,
+                    Err(err) => {
+                        conn_task.abort();
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = readiness {
+                    conn_task.abort();
+                    return Err(err);
+                }
+                let result = match with_total_deadline(
+                    sender.send_request(prepared),
+                    total_deadline,
+                    opts,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        conn_task.abort();
+                        return Err(err);
+                    }
+                };
+                let response = match result {
+                    Ok(response) => response,
+                    Err(e) => {
+                        conn_task.abort();
+                        return Err(map_manual_exchange_error(e, forward_proxy));
+                    }
+                };
                 self.manual_pool.put_h2(key, sender.clone());
                 Ok(response.map(TransportBody::direct))
             }
@@ -1301,31 +1342,192 @@ impl tokio::io::AsyncWrite for ManualStream {
     }
 }
 
-/// Stream adapter that signals once the peer has sent any bytes.
+/// Stream adapter that detects when the server's HTTP/2 connection preface
+/// (a complete, valid initial `SETTINGS` frame) has arrived.
 ///
 /// HTTP/2's client handshake and `SendRequest::ready()` both complete without
-/// waiting for the server connection preface (the initial `SETTINGS` frame).
-/// This adapter wakes a `Notify` on the first non-empty read so the transport
-/// can bound server connection establishment with `connect_timeout` without
-/// counting response-head latency against that timeout.
+/// waiting for the server preface. This adapter watches the bytes read by the
+/// connection task, validates the initial `SETTINGS` frame, and wakes the
+/// transport waiter on protocol readiness, EOF, I/O error, an invalid prefix,
+/// or connection-task exit. The original bytes are still delivered unchanged
+/// to hyper (`ReadBuf` contents are only inspected, never consumed here).
+#[cfg(feature = "http2")]
+const SETTINGS_FRAME_TYPE: u8 = 0x4;
+#[cfg(feature = "http2")]
+const SETTINGS_ACK_FLAG: u8 = 0x1;
+#[cfg(feature = "http2")]
+const SETTINGS_HEADER_LEN: usize = 9;
+#[cfg(feature = "http2")]
+const MAX_SETTINGS_FRAME_LEN: usize = 16_384;
+
+#[cfg(feature = "http2")]
+#[derive(Debug, Clone)]
+enum PrefaceOutcome {
+    Ready,
+    Closed,
+    Io {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+    Invalid(String),
+    ConnectionFailed(String),
+}
+
+#[cfg(feature = "http2")]
+struct PrefaceState {
+    outcome: Option<PrefaceOutcome>,
+    buffer: Vec<u8>,
+}
+
+#[cfg(feature = "http2")]
+struct PrefaceShared {
+    state: Mutex<PrefaceState>,
+    notify: tokio::sync::Notify,
+}
+
+#[cfg(feature = "http2")]
+impl PrefaceShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PrefaceState {
+                outcome: None,
+                buffer: Vec::new(),
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn mark_if_pending(&self, outcome: PrefaceOutcome) {
+        let marked = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.outcome.is_none() {
+                state.outcome = Some(outcome);
+                state.buffer.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if marked {
+            self.notify.notify_one();
+        }
+    }
+
+    fn observe(&self, data: &[u8]) {
+        let outcome = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.outcome.is_some() {
+                return;
+            }
+            state.buffer.extend_from_slice(data);
+            let mut outcome = None;
+            if !state.buffer.is_empty() {
+                // A SETTINGS frame payload is at most 16 KiB, so the high byte
+                // of its 24-bit length is always zero. Reject non-prefix bytes
+                // immediately instead of waiting for a complete header.
+                if state.buffer[0] != 0 {
+                    outcome = Some(PrefaceOutcome::Invalid(
+                        "expected HTTP/2 SETTINGS frame header".to_string(),
+                    ));
+                } else if state.buffer.len() >= SETTINGS_HEADER_LEN {
+                    let len = ((state.buffer[0] as usize) << 16)
+                        | ((state.buffer[1] as usize) << 8)
+                        | (state.buffer[2] as usize);
+                    let frame_type = state.buffer[3];
+                    let flags = state.buffer[4];
+                    let stream_id = (((state.buffer[5] & 0x7f) as u32) << 24)
+                        | ((state.buffer[6] as u32) << 16)
+                        | ((state.buffer[7] as u32) << 8)
+                        | (state.buffer[8] as u32);
+                    let invalid = if frame_type != SETTINGS_FRAME_TYPE {
+                        Some(format!(
+                            "expected SETTINGS frame, got frame type {frame_type}"
+                        ))
+                    } else if flags & SETTINGS_ACK_FLAG != 0 {
+                        Some("received SETTINGS ACK before initial SETTINGS".to_string())
+                    } else if stream_id != 0 {
+                        Some(format!(
+                            "SETTINGS frame must use stream 0, got {stream_id}"
+                        ))
+                    } else if !len.is_multiple_of(6) {
+                        Some(format!("SETTINGS frame length {len} is not a multiple of 6"))
+                    } else if len > MAX_SETTINGS_FRAME_LEN {
+                        Some(format!(
+                            "SETTINGS frame length {len} exceeds maximum {MAX_SETTINGS_FRAME_LEN}"
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = invalid {
+                        outcome = Some(PrefaceOutcome::Invalid(reason));
+                    } else if state.buffer.len() >= SETTINGS_HEADER_LEN + len {
+                        outcome = Some(PrefaceOutcome::Ready);
+                    }
+                }
+            }
+            if let Some(out) = outcome.clone() {
+                state.outcome = Some(out.clone());
+                state.buffer.clear();
+                Some(out)
+            } else {
+                None
+            }
+        };
+        if outcome.is_some() {
+            self.notify.notify_one();
+        }
+    }
+
+    async fn wait(&self) -> Result<()> {
+        loop {
+            let outcome = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.outcome.clone()
+            };
+            if let Some(outcome) = outcome {
+                return preface_outcome_result(outcome);
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+fn preface_outcome_result(outcome: PrefaceOutcome) -> Result<()> {
+    match outcome {
+        PrefaceOutcome::Ready => Ok(()),
+        PrefaceOutcome::Closed => Err(Error::Connect(ConnectError::new(
+            "connection closed before HTTP/2 server initial SETTINGS frame",
+        ))),
+        PrefaceOutcome::Io { kind, message } => Err(Error::Connect(ConnectError::with_source(
+            format!("failed to read HTTP/2 server preface: {message}"),
+            std::io::Error::new(kind, message),
+        ))),
+        PrefaceOutcome::Invalid(reason) => Err(Error::Connect(ConnectError::new(format!(
+            "invalid HTTP/2 server preface: {reason}"
+        )))),
+        PrefaceOutcome::ConnectionFailed(message) => Err(Error::Connect(ConnectError::new(format!(
+            "HTTP/2 connection failed before server preface: {message}"
+        )))),
+    }
+}
+
 #[cfg(feature = "http2")]
 struct FirstReadNotify<S> {
     inner: S,
-    notify: Arc<tokio::sync::Notify>,
-    signalled: bool,
+    preface: Arc<PrefaceShared>,
 }
 
 #[cfg(feature = "http2")]
 impl<S> FirstReadNotify<S> {
-    fn new(inner: S) -> (Self, Arc<tokio::sync::Notify>) {
-        let notify = Arc::new(tokio::sync::Notify::new());
+    fn new(inner: S) -> (Self, Arc<PrefaceShared>) {
+        let preface = Arc::new(PrefaceShared::new());
         (
             Self {
                 inner,
-                notify: notify.clone(),
-                signalled: false,
+                preface: preface.clone(),
             },
-            notify,
+            preface,
         )
     }
 }
@@ -1341,13 +1543,24 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstReadNotify<S
         let filled_before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                if !this.signalled && buf.filled().len() > filled_before {
-                    this.signalled = true;
-                    this.notify.notify_one();
+                let filled = buf.filled();
+                if filled.len() == filled_before {
+                    // EOF (zero bytes read) must wake the readiness waiter
+                    // immediately instead of letting it wait for a deadline.
+                    this.preface.mark_if_pending(PrefaceOutcome::Closed);
+                } else {
+                    this.preface.observe(&filled[filled_before..]);
                 }
                 Poll::Ready(Ok(()))
             }
-            other => other,
+            Poll::Ready(Err(e)) => {
+                let kind = e.kind();
+                let message = e.to_string();
+                this.preface
+                    .mark_if_pending(PrefaceOutcome::Io { kind, message });
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }

@@ -26,6 +26,26 @@ impl SharedSource {
     pub(crate) fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
         self.0.downcast_ref::<E>()
     }
+
+    pub(crate) fn as_error(&self) -> &(dyn StdError + 'static) {
+        self.0.as_ref()
+    }
+}
+
+/// Returns the error wrapped by a [`SharedSource`], or the error itself when
+/// it is not a shared source wrapper.
+///
+/// Source-chain accessors use this so standard `std::error::Error::source()`
+/// traversal exposes the original concrete error directly. Without it the
+/// chain would contain a `SharedSource` node whose `Display` repeats the text
+/// of the following node, producing duplicate text in user-visible chains.
+pub(crate) fn unwrap_shared_source<'a>(
+    error: &'a (dyn StdError + 'static),
+) -> &'a (dyn StdError + 'static) {
+    match error.downcast_ref::<SharedSource>() {
+        Some(shared) => shared.as_error(),
+        None => error,
+    }
 }
 
 impl fmt::Debug for SharedSource {
@@ -103,7 +123,9 @@ macro_rules! simple_error {
 
         impl StdError for $name {
             fn source(&self) -> Option<&(dyn StdError + 'static)> {
-                self.source.as_deref().map(|e| e as &(dyn StdError + 'static))
+                self.source
+                    .as_deref()
+                    .map(|e| unwrap_shared_source(e as &(dyn StdError + 'static)))
             }
         }
     };
@@ -224,7 +246,9 @@ impl fmt::Display for TimeoutError {
 
 impl StdError for TimeoutError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.source.as_deref().map(|e| e as &(dyn StdError + 'static))
+        self.source
+                    .as_deref()
+                    .map(|e| unwrap_shared_source(e as &(dyn StdError + 'static)))
     }
 }
 
@@ -310,7 +334,9 @@ impl fmt::Display for TooManyRedirects {
 
 impl StdError for TooManyRedirects {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.source.as_deref().map(|e| e as &(dyn StdError + 'static))
+        self.source
+                    .as_deref()
+                    .map(|e| unwrap_shared_source(e as &(dyn StdError + 'static)))
     }
 }
 
@@ -510,7 +536,7 @@ impl StdError for Error {
             Error::HttpStatus(e) => Some(e),
             Error::Decode(e) => Some(e),
             Error::Body(e) => Some(e),
-            Error::Other(e) => Some(e.as_ref()),
+            Error::Other(e) => Some(unwrap_shared_source(e.as_ref())),
         }
     }
 }

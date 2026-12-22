@@ -24,7 +24,8 @@ use crate::client::request_builder::RequestSpec;
 use crate::core::body::Body;
 use crate::core::error::{
     BodyError, BoxError, BuilderError, ConnectError, DecodeError, InvalidRequest, ProxyError,
-    RedirectErrorReason, SharedSource, TimeoutError, TlsError, TooManyRedirects as CoreTooManyRedirects,
+    unwrap_shared_source, RedirectErrorReason, SharedSource, TimeoutError, TlsError,
+    TooManyRedirects as CoreTooManyRedirects,
 };
 use crate::core::options::{
     HttpVersionPreference, Options, Progress, ProxyConfig, RedirectPolicy, RetryPolicy, Sink,
@@ -193,7 +194,7 @@ impl std::error::Error for Error {
             Error::HttpStatus(e) => Some(e),
             Error::Decode(e) => Some(e),
             Error::Body(e) => Some(e),
-            Error::Other(e) => Some(e.as_ref()),
+            Error::Other(e) => Some(unwrap_shared_source(e.as_ref())),
         }
     }
 }
@@ -1098,7 +1099,7 @@ impl std::fmt::Display for IoErrorSource {
 
 impl StdError for IoErrorSource {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(self.0.as_ref())
+        Some(unwrap_shared_source(self.0.as_ref()))
     }
 }
 

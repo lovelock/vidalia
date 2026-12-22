@@ -1432,6 +1432,494 @@ mod network_tests {
         );
         server.abort();
     }
+
+    #[cfg(feature = "http2")]
+    fn client_sent_h2_headers(bytes: &[u8]) -> bool {
+        const MAGIC: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        if !bytes.starts_with(MAGIC) {
+            return false;
+        }
+        let mut pos = MAGIC.len();
+        while pos + 9 <= bytes.len() {
+            let len = ((bytes[pos] as usize) << 16)
+                | ((bytes[pos + 1] as usize) << 8)
+                | (bytes[pos + 2] as usize);
+            if bytes[pos + 3] == 1 {
+                return true;
+            }
+            if pos + 9 + len > bytes.len() {
+                return false;
+            }
+            pos += 9 + len;
+        }
+        false
+    }
+
+    #[cfg(feature = "http2")]
+    async fn spawn_scripted_h2_origin(
+        settings_delay: Duration,
+        include_magic: bool,
+        byte_delay: Duration,
+    ) -> (std::net::SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if !settings_delay.is_zero() {
+                        tokio::time::sleep(settings_delay).await;
+                    }
+                    let mut preface = Vec::new();
+                    if include_magic {
+                        preface.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                    }
+                    preface.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+                    if byte_delay.is_zero() {
+                        if stream.write_all(&preface).await.is_err() {
+                            return;
+                        }
+                    } else {
+                        for byte in preface {
+                            if stream.write_all(&[byte]).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(byte_delay).await;
+                        }
+                    }
+                    if stream.flush().await.is_err() {
+                        return;
+                    }
+                    let mut received = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                    while tokio::time::Instant::now() < deadline
+                        && !client_sent_h2_headers(&received)
+                    {
+                        match tokio::time::timeout(
+                            Duration::from_millis(100),
+                            stream.read(&mut tmp),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) => return,
+                            Ok(Ok(n)) => received.extend_from_slice(&tmp[..n]),
+                            Err(_) => continue,
+                        }
+                    }
+                    if !client_sent_h2_headers(&received) {
+                        return;
+                    }
+                    // ACK the client's SETTINGS, then send :status 200 and "ok".
+                    let response: &[u8] = &[
+                        0, 0, 0, 4, 1, 0, 0, 0, 0, // SETTINGS ACK
+                        0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88, // HEADERS END_HEADERS stream 1
+                        0, 0, 2, 0, 1, 0, 0, 0, 1, b'o', b'k', // DATA END_STREAM
+                    ];
+                    let _ = stream.write_all(response).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[cfg(feature = "http2")]
+    async fn spawn_one_byte_stall_origin() -> (std::net::SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = stream.write_all(&[0]).await;
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[cfg(feature = "http2")]
+    async fn spawn_close_on_accept_origin() -> (std::net::SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                drop(stream);
+            }
+        });
+        (addr, handle)
+    }
+
+    #[cfg(feature = "http2")]
+    async fn spawn_invalid_prefix_origin(
+        payload: Vec<u8>,
+    ) -> (std::net::SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = payload.clone();
+                tokio::spawn(async move {
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[cfg(feature = "http2")]
+    fn h2_prior_client(
+        connect_timeout: Option<Duration>,
+        total_timeout: Option<Duration>,
+    ) -> AsyncClient {
+        let mut builder = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge);
+        if let Some(timeout) = connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
+        if let Some(timeout) = total_timeout {
+            builder = builder.timeout(timeout);
+        }
+        builder.build().unwrap()
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn r5_1_h2_server_settings_are_required_for_readiness() {
+        // A complete SETTINGS frame arriving after 400ms: a 150ms
+        // connect_timeout must fire instead of accepting partial readiness.
+        let (addr, server) = spawn_scripted_h2_origin(
+            Duration::from_millis(400),
+            false,
+            Duration::ZERO,
+        )
+        .await;
+        let client = h2_prior_client(Some(Duration::from_millis(150)), None);
+        let started = Instant::now();
+        let err = client
+            .get(format!("http://{}/delayed", addr))
+            .send()
+            .await
+            .expect_err("delayed SETTINGS must hit connect_timeout");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(600), "elapsed {elapsed:?}");
+        let timeout = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .unwrap_or_else(|| panic!("expected TimeoutError, got {err}"));
+        assert_eq!(timeout.phase(), TimeoutPhase::Connect);
+        assert_eq!(timeout.duration(), Some(Duration::from_millis(150)));
+        server.abort();
+
+        // With a 500ms connect_timeout, the same server succeeds and returns
+        // the response written by the scripted origin.
+        let (addr, server) = spawn_scripted_h2_origin(
+            Duration::from_millis(400),
+            false,
+            Duration::ZERO,
+        )
+        .await;
+        let client = h2_prior_client(Some(Duration::from_millis(500)), Some(Duration::from_secs(2)));
+        let started = Instant::now();
+        let resp = client
+            .get(format!("http://{}/delayed", addr))
+            .send()
+            .await
+            .expect("SETTINGS within connect_timeout must succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(350) && elapsed < Duration::from_millis(1500),
+            "unexpected elapsed {elapsed:?}"
+        );
+        server.abort();
+
+        // A server that prepends client-side connection magic before SETTINGS
+        // uses an invalid server prefix; it must fail fast, not be accepted.
+        let (addr, server) = spawn_scripted_h2_origin(Duration::ZERO, true, Duration::ZERO).await;
+        let client = h2_prior_client(None, None);
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.get(format!("http://{}/magic", addr)).send(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("server magic prefix hung"));
+        let err = result.expect_err("client connection magic is not a valid server preface");
+        assert!(!err.is_timeout(), "expected non-timeout prefix error: {err}");
+        assert!(started.elapsed() < Duration::from_millis(600));
+        server.abort();
+
+        // Fragmented SETTINGS (one byte every 30ms): readiness only after the
+        // full 9-byte frame, so a 150ms connect_timeout fires, while 600ms
+        // allows the exchange to complete.
+        let (addr, server) = spawn_scripted_h2_origin(
+            Duration::ZERO,
+            false,
+            Duration::from_millis(30),
+        )
+        .await;
+        let client = h2_prior_client(Some(Duration::from_millis(150)), None);
+        let started = Instant::now();
+        let err = client
+            .get(format!("http://{}/fragmented", addr))
+            .send()
+            .await
+            .expect_err("fragmented SETTINGS must not be ready after the first byte");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(600), "elapsed {elapsed:?}");
+        let timeout = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .unwrap_or_else(|| panic!("expected TimeoutError, got {err}"));
+        assert_eq!(timeout.phase(), TimeoutPhase::Connect);
+        assert_eq!(timeout.duration(), Some(Duration::from_millis(150)));
+        server.abort();
+
+        let (addr, server) = spawn_scripted_h2_origin(
+            Duration::ZERO,
+            false,
+            Duration::from_millis(30),
+        )
+        .await;
+        let client = h2_prior_client(Some(Duration::from_millis(700)), Some(Duration::from_secs(2)));
+        let started = Instant::now();
+        let resp = client
+            .get(format!("http://{}/fragmented", addr))
+            .send()
+            .await
+            .expect("byte-by-byte SETTINGS must eventually be ready");
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(1500),
+            "unexpected elapsed {elapsed:?}"
+        );
+        server.abort();
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn r5_1_h2_close_and_one_byte_stall_wake_immediately() {
+        // Server accepts and immediately closes. With no timeout (manual path
+        // via on_stats) and with connect_timeout(150ms), the real connection
+        // error must be returned immediately instead of hanging or timing out.
+        for mode in ["on_stats", "connect_timeout"] {
+            let (addr, server) = spawn_close_on_accept_origin().await;
+            let client = if mode == "on_stats" {
+                AsyncClient::builder()
+                    .http_version(HttpVersionPreference::Http2PriorKnowledge)
+                    .on_stats(|_| {})
+                    .build()
+                    .unwrap()
+            } else {
+                h2_prior_client(Some(Duration::from_millis(150)), None)
+            };
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.get(format!("http://{}/closed", addr)).send(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: close-on-accept hung"));
+            let err = result.expect_err("closed connection must fail");
+            assert!(
+                !err.is_timeout(),
+                "{mode}: expected a real connection error, got timeout: {err}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(600),
+                "{mode}: elapsed {:?}",
+                started.elapsed()
+            );
+            server.abort();
+        }
+
+        // The server sends one byte (not even a full frame header) and stalls.
+        // Both with and without a longer total timeout, connect_timeout(150ms)
+        // must fire with Timeout(Connect, 150ms).
+        for total in [None, Some(Duration::from_millis(800))] {
+            let (addr, server) = spawn_one_byte_stall_origin().await;
+            let client = h2_prior_client(Some(Duration::from_millis(150)), total);
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.get(format!("http://{}/stall", addr)).send(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("one-byte stall hung (total={total:?})"));
+            let err = result.expect_err("one-byte stall must fail");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(80) && elapsed < Duration::from_millis(600),
+                "unexpected elapsed {elapsed:?}"
+            );
+            let timeout = err
+                .downcast_ref::<vidalia::TimeoutError>()
+                .unwrap_or_else(|| panic!("expected TimeoutError, got {err}"));
+            assert_eq!(timeout.phase(), TimeoutPhase::Connect);
+            assert_eq!(timeout.duration(), Some(Duration::from_millis(150)));
+            server.abort();
+        }
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn r5_1_invalid_h2_server_prefix_fails_fast() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("http1-garbage", b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()),
+            ("headers-before-settings", vec![0, 0, 0, 1, 5, 0, 0, 0, 1]),
+            ("settings-ack-first", vec![0, 0, 0, 4, 1, 0, 0, 0, 0]),
+            ("settings-length-not-multiple-of-6", vec![0, 0, 5, 4, 0, 0, 0, 0, 0]),
+            ("settings-length-too-large", vec![0, 0x40, 0x01, 4, 0, 0, 0, 0, 0]),
+        ];
+        for (label, payload) in cases {
+            let (addr, server) = spawn_invalid_prefix_origin(payload).await;
+            let client = AsyncClient::builder()
+                .http_version(HttpVersionPreference::Http2PriorKnowledge)
+                .on_stats(|_| {})
+                .build()
+                .unwrap();
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.get(format!("http://{}/invalid", addr)).send(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: invalid prefix hung"));
+            let err = result.expect_err("invalid prefix must fail");
+            assert!(
+                !err.is_timeout(),
+                "{label}: expected a non-timeout error, got {err}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(600),
+                "{label}: elapsed {:?}",
+                started.elapsed()
+            );
+            server.abort();
+        }
+    }
+
+    #[cfg(all(feature = "http2", feature = "rustls-tls"))]
+    async fn spawn_tls_h2_origin() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cert = rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(&include_bytes!("fixtures/key.der")[..]),
+        );
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+                        return;
+                    }
+                    let service = hyper::service::service_fn(
+                        |req: http::Request<hyper::body::Incoming>| async move {
+                            if req.uri().path() == "/slow" {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    b"tls-pong",
+                                )))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(response)
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                    .await;
+                });
+            }
+        });
+        (addr, accepts, handle)
+    }
+
+    #[cfg(all(feature = "http2", feature = "rustls-tls"))]
+    #[tokio::test]
+    async fn r5_1_https_alpn_h2_normal_and_delayed_response() {
+        let (addr, accepts, server) = spawn_tls_h2_origin().await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Auto)
+            .tls_ca_cert_der(&include_bytes!("fixtures/ca.der")[..])
+            .connect_timeout(Duration::from_millis(150))
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("https://127.0.0.1:{}/fast", addr.port()))
+            .send()
+            .await
+            .expect("HTTPS + ALPN h2 normal request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "tls-pong");
+
+        let started = Instant::now();
+        let resp = client
+            .get(format!("https://127.0.0.1:{}/slow", addr.port()))
+            .send()
+            .await
+            .expect("delayed response over ALPN h2 must not hit connect_timeout");
+        assert_eq!(resp.text().await.unwrap(), "tls-pong");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(900),
+            "unexpected elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the two HTTPS/2 requests must reuse one connection"
+        );
+        server.abort();
+    }
 }
 
 #[cfg(feature = "decompress")]
@@ -1748,7 +2236,6 @@ mod blocking_tests {
 
     #[test]
     fn r10_cached_failure_preserves_source_and_failed_body_is_replayed() {
-        use std::error::Error as _;
 
         #[derive(Debug)]
         struct RootCause;
@@ -1773,7 +2260,7 @@ mod blocking_tests {
         let resp = client.get("/broken").send().expect("response");
         let first = resp.bytes().expect_err("first read fails");
         assert_eq!(
-            first.source().map(|s| s.to_string()).as_deref(),
+            std::error::Error::source(&first).map(|s| s.to_string()).as_deref(),
             Some("root-cause"),
             "first failure lost source: {first}"
         );
@@ -1781,7 +2268,7 @@ mod blocking_tests {
         assert!(first.downcast_ref::<RootCause>().is_some());
         let second = resp.bytes().expect_err("second read fails");
         assert_eq!(
-            second.source().map(|s| s.to_string()).as_deref(),
+            std::error::Error::source(&second).map(|s| s.to_string()).as_deref(),
             Some("root-cause"),
             "cached failure lost source: {second}"
         );
@@ -2037,6 +2524,144 @@ mod blocking_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn r5_2_standard_source_chain_has_no_duplicate_shared_source_nodes() {
+        #[derive(Debug)]
+        struct RootCause;
+        impl std::fmt::Display for RootCause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("r5-root-cause")
+            }
+        }
+        impl std::error::Error for RootCause {}
+
+        #[derive(Debug)]
+        struct Wrapper(TimeoutError);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "r5-wrapper: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        fn client_for_path() -> Client {
+            let handler = handler_fn(|req, _opts| async move {
+                let err = match req.uri().path() {
+                    "/timeout" => CoreError::Timeout(TimeoutError::with_source(
+                        TimeoutPhase::Body,
+                        Some(Duration::from_millis(13)),
+                        RootCause,
+                    )),
+                    "/wrapper" => CoreError::Other(Box::new(Wrapper(TimeoutError::new(
+                        TimeoutPhase::Body,
+                        Some(Duration::from_millis(13)),
+                    )))),
+                    _ => CoreError::Other(Box::new(RootCause)),
+                };
+                let body = Body::from_stream(stream::once(async move { Err(err) }));
+                Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
+            });
+            blocking_client_with(handler)
+        }
+
+        fn source_texts(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
+            // Start at the first source node: the facade Error is a transparent
+            // enum wrapper whose Display delegates to that node.
+            let mut texts = Vec::new();
+            let mut current = error.source();
+            let mut hops = 0usize;
+            while let Some(node) = current {
+                hops += 1;
+                assert!(hops <= 16, "source chain cycle or excessive depth");
+                texts.push(node.to_string());
+                current = node.source();
+            }
+            texts
+        }
+
+        for path in ["/timeout", "/wrapper", "/other"] {
+            let client = client_for_path();
+            let resp = client.get(path).send().expect("response");
+            let first = resp.bytes().expect_err("first read fails");
+            let cached = resp.bytes().expect_err("cached read fails");
+            for (label, err) in [("first", &first), ("cached", &cached)] {
+                let texts = source_texts(err);
+                assert!(!texts.is_empty(), "{label}/{path}: empty source chain");
+                for pair in texts.windows(2) {
+                    assert_ne!(
+                        pair[0], pair[1],
+                        "{label}/{path}: duplicate adjacent source text node: {texts:?}"
+                    );
+                }
+                let expected = match path {
+                    "/timeout" | "/wrapper" => "r5-root-cause",
+                    _ => "r5-root-cause",
+                };
+                if path != "/wrapper" {
+                    assert_eq!(
+                        texts.iter().filter(|text| text.as_str() == expected).count(),
+                        1,
+                        "{label}/{path}: unexpected root-cause count in {texts:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r5_2_http_status_reader_error_is_documented_degradation() {
+        use std::error::Error as _;
+        use vidalia::core::error::{BodyError, HttpStatusError};
+
+        let handler = handler_fn(|_req, _opts| async {
+            let status = HttpStatusError::new(
+                CoreResponse::new(StatusCode::IM_A_TEAPOT, "teapot"),
+                http::Method::GET,
+                http::Uri::from_static("http://test.invalid/tea"),
+            );
+            let body = Body::from_stream(stream::once(async move {
+                Err(CoreError::HttpStatus(status))
+            }));
+            Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
+        });
+        let client = blocking_client_with(handler);
+        let resp = client.get("/tea").send().expect("response");
+        let mut reader = resp.into_reader();
+        let io_err = std::io::Read::read(&mut reader, &mut [0u8; 8])
+            .expect_err("reader must return the body stream error");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::Other);
+        assert!(
+            io_err.to_string().contains("418"),
+            "degraded HttpStatus message lost status: {io_err}"
+        );
+        // `HttpStatusError` owns a `Response` containing a non-Sync streaming
+        // body, so it cannot be stored as `Box<dyn Error + Send + Sync>`.
+        // `io_error_from_core` therefore degrades it to a `BodyError` message;
+        // this assertion pins that documented contract.
+        let source = io_err.source().expect("io error source");
+        assert!(
+            source.downcast_ref::<BodyError>().is_some(),
+            "expected BodyError degradation, got {source}"
+        );
+        assert!(
+            source.downcast_ref::<HttpStatusError>().is_none(),
+            "HttpStatusError is not Send+Sync and cannot be kept as BoxError"
+        );
+        let mut saw_http_status_error = false;
+        let mut current = Some(source);
+        while let Some(node) = current {
+            if node.downcast_ref::<HttpStatusError>().is_some() {
+                saw_http_status_error = true;
+            }
+            current = node.source();
+        }
+        assert!(!saw_http_status_error);
     }
 }
 
