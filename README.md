@@ -238,7 +238,7 @@ cargo test
 cargo test --all-features
 cargo test --doc
 
-# 基准（criterion：0/1/5/10 层空中间件、header 修改层（预构造 HeaderName）、body 直通（Bytes/Stream 真实消费）、请求 try_clone 重试成本、阻塞门面开销、裸 hyper-util 基线）
+# 基准（criterion：0/1/5/10 层空中间件、header 修改层（预构造 HeaderName）、body 直通（Bytes/Stream 真实消费）、请求 try_clone 重试成本、阻塞门面（默认栈/minimal/reader 调用线程路径）、裸 hyper-util 与本地 loopback 上 async/blocking 基线）
 cargo bench --bench pipeline
 
 # 检查

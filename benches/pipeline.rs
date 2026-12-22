@@ -162,22 +162,47 @@ fn bench_hyper_util_baseline(_: &mut Criterion) {}
 
 #[cfg(feature = "blocking")]
 fn bench_blocking_facade(c: &mut Criterion) {
+    use std::io::Read;
     use vidalia::Client;
 
-    let handler = handler_fn(|_req: Request, _opts: Options| async move {
-        Ok::<_, vidalia::AsyncError>(Response::new(StatusCode::OK, "ok"))
-    });
-    let client = Client::builder()
-        .base_uri("http://bench.invalid/")
-        .unwrap()
-        .handler(handler)
-        .build()
-        .unwrap();
+    let make_client = |minimal: bool| {
+        let handler = handler_fn(|_req: Request, _opts: Options| async move {
+            Ok::<_, vidalia::AsyncError>(Response::new(StatusCode::OK, "ok"))
+        });
+        let builder = Client::builder()
+            .base_uri("http://bench.invalid/")
+            .unwrap()
+            .handler(handler);
+        let builder = if minimal {
+            builder.without_default_middleware()
+        } else {
+            builder
+        };
+        builder.build().unwrap()
+    };
+    let default_client = make_client(false);
+    let minimal_client = make_client(true);
+
     let mut group = c.benchmark_group("blocking_facade");
-    group.bench_function("sync_client", |b| {
+    group.bench_function("default_stack_bytes", |b| {
         b.iter(|| {
-            let resp = client.get("/items").send().unwrap();
+            let resp = default_client.get("/items").send().unwrap();
             black_box(resp.bytes().unwrap());
+        });
+    });
+    group.bench_function("minimal_stack_bytes", |b| {
+        b.iter(|| {
+            let resp = minimal_client.get("/items").send().unwrap();
+            black_box(resp.bytes().unwrap());
+        });
+    });
+    group.bench_function("default_stack_reader", |b| {
+        b.iter(|| {
+            let resp = default_client.get("/items").send().unwrap();
+            let mut reader = resp.into_reader();
+            let mut out = Vec::with_capacity(2);
+            reader.read_to_end(&mut out).unwrap();
+            black_box(out);
         });
     });
     group.finish();
@@ -185,37 +210,58 @@ fn bench_blocking_facade(c: &mut Criterion) {
 
 #[cfg(feature = "hyper")]
 fn bench_hyper_util_baseline(c: &mut Criterion) {
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::mpsc;
     use hyper_util::client::legacy::Client as LegacyClient;
     use hyper_util::rt::TokioExecutor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use vidalia::AsyncClient;
 
+    let std_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let server_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        server_runtime.block_on(async move {
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            let _ = ready_tx.send(());
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+    });
+    ready_rx.recv().unwrap();
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
-    let addr = listener.local_addr().unwrap();
-    runtime.spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
-            });
-        }
-    });
     let bare: LegacyClient<_, String> = LegacyClient::builder(TokioExecutor::new()).build_http();
     let url = format!("http://{addr}/baseline");
     let client = AsyncClient::builder().build().unwrap();
+    #[cfg(feature = "blocking")]
+    let blocking_client = vidalia::Client::builder().build().unwrap();
+    #[cfg(feature = "blocking")]
+    let blocking_minimal = vidalia::Client::builder()
+        .without_default_middleware()
+        .build()
+        .unwrap();
 
     let mut group = c.benchmark_group("network_baseline");
     group.bench_function("bare_hyper_util", |b| {
@@ -244,6 +290,21 @@ fn bench_hyper_util_baseline(c: &mut Criterion) {
             })
         });
     });
+    #[cfg(feature = "blocking")]
+    {
+        group.bench_function("vidalia_blocking", |b| {
+            b.iter(|| {
+                let resp = blocking_client.get(&url).send().unwrap();
+                black_box(resp.bytes().unwrap());
+            })
+        });
+        group.bench_function("vidalia_blocking_minimal", |b| {
+            b.iter(|| {
+                let resp = blocking_minimal.get(&url).send().unwrap();
+                black_box(resp.bytes().unwrap());
+            })
+        });
+    }
     group.finish();
 }
 
