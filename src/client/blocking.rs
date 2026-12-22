@@ -1050,6 +1050,58 @@ impl std::fmt::Debug for Response {
     }
 }
 
+/// Convert a pipeline error into an `io::Error` while preserving both the
+/// error kind and the original error as the source node. This keeps the
+/// standard `std::error::Error::source()` chain (and its downcasts) intact for
+/// callers of [`SyncBodyReader::read`].
+fn io_error_from_core(err: crate::core::error::Error) -> std::io::Error {
+    use crate::core::error::Error as CoreError;
+    let kind = if err.is_timeout() {
+        std::io::ErrorKind::TimedOut
+    } else if err.is_connect() {
+        std::io::ErrorKind::ConnectionAborted
+    } else {
+        std::io::ErrorKind::Other
+    };
+    let source: BoxError = match err {
+        CoreError::Builder(e) => Box::new(e),
+        CoreError::InvalidRequest(e) => Box::new(e),
+        CoreError::Connect(e) => Box::new(e),
+        CoreError::Timeout(e) => Box::new(e),
+        CoreError::Tls(e) => Box::new(e),
+        CoreError::Proxy(e) => Box::new(e),
+        CoreError::Redirect(e) => Box::new(e),
+        CoreError::HttpStatus(e) => Box::new(BodyError::new(e.to_string())),
+        CoreError::Decode(e) => Box::new(e),
+        CoreError::Body(e) => Box::new(e),
+        CoreError::Other(e) => e,
+    };
+    std::io::Error::new(kind, IoErrorSource(source))
+}
+
+/// `std::io::Error::source()` skips the custom payload itself and returns that
+/// payload's own source. Wrapping the payload keeps the original pipeline error
+/// as the first source node, so standard source-chain downcasts reach it.
+struct IoErrorSource(BoxError);
+
+impl std::fmt::Debug for IoErrorSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::Display for IoErrorSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl StdError for IoErrorSource {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 /// Synchronous reader adaptor returned by [`Response::into_reader`].
 pub struct SyncBodyReader {
     runtime: Arc<BackgroundRuntime>,
@@ -1096,7 +1148,7 @@ impl Read for SyncBodyReader {
                 }
                 Some(Err(err)) => {
                     self.done = true;
-                    return Err(std::io::Error::other(format!("{err}")));
+                    return Err(io_error_from_core(err));
                 }
                 None => {
                     self.done = true;

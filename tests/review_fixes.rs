@@ -1220,6 +1220,218 @@ mod network_tests {
         redirect_server.await.unwrap();
         target_server.abort();
     }
+
+    #[cfg(feature = "http2")]
+    async fn spawn_h2_test_origin(
+        first_connection_delay: Duration,
+        later_connection_delay: Duration,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        JoinHandle<()>,
+    ) {
+        use std::time::Duration as StdDuration;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let handle = tokio::spawn(async move {
+            let mut index = 0usize;
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let delay = if index == 0 {
+                    first_connection_delay
+                } else {
+                    later_connection_delay
+                };
+                index += 1;
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |_req: http::Request<hyper::body::Incoming>| async move {
+                            if delay != StdDuration::ZERO {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"pong")))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(response)
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+                });
+            }
+        });
+        (addr, accepts, handle)
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn high1_h2_slow_response_head_is_bounded_only_by_total_timeout() {
+        // connect_timeout 150ms, total 1000ms, slow response 300ms: succeeds.
+        let (addr, accepts, server) = spawn_h2_test_origin(
+            Duration::from_millis(300),
+            Duration::ZERO,
+        )
+        .await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge)
+            .connect_timeout(Duration::from_millis(150))
+            .timeout(Duration::from_millis(1000))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let resp = client
+            .get(format!("http://{}/slow", addr))
+            .send()
+            .await
+            .expect("slow H2 response head must not hit connect_timeout");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "pong");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(900),
+            "unexpected elapsed {elapsed:?}"
+        );
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+
+        // connect_timeout 150ms, no total timeout: slow response succeeds.
+        let (addr, _accepts, server) = spawn_h2_test_origin(
+            Duration::from_millis(300),
+            Duration::ZERO,
+        )
+        .await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge)
+            .connect_timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("http://{}/slow-no-total", addr))
+            .send()
+            .await
+            .expect("response wait must not be bounded by connect_timeout when no total is set");
+        assert_eq!(resp.text().await.unwrap(), "pong");
+        server.abort();
+
+        // connect_timeout 150ms, total 100ms: total wins and reports ResponseHead.
+        let (addr, _accepts, server) = spawn_h2_test_origin(
+            Duration::from_millis(300),
+            Duration::ZERO,
+        )
+        .await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge)
+            .connect_timeout(Duration::from_millis(150))
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let err = client
+            .get(format!("http://{}/slow-total-shorter", addr))
+            .send()
+            .await
+            .expect_err("total timeout must bound response-head wait");
+        assert!(started.elapsed() < Duration::from_millis(600));
+        let timeout = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .expect("TimeoutError");
+        assert_eq!(timeout.phase(), TimeoutPhase::ResponseHead);
+        assert_eq!(timeout.duration(), Some(Duration::from_millis(100)));
+        server.abort();
+
+        // connect_timeout 800ms > total 100ms: total wins, phase is ResponseHead.
+        let (addr, _accepts, server) = spawn_h2_test_origin(
+            Duration::from_millis(300),
+            Duration::ZERO,
+        )
+        .await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge)
+            .connect_timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let err = client
+            .get(format!("http://{}/slow-connect-longer", addr))
+            .send()
+            .await
+            .expect_err("total timeout must bound response-head wait");
+        assert!(started.elapsed() < Duration::from_millis(600));
+        let timeout = err
+            .downcast_ref::<vidalia::TimeoutError>()
+            .expect("TimeoutError");
+        assert_eq!(timeout.phase(), TimeoutPhase::ResponseHead);
+        assert_eq!(timeout.duration(), Some(Duration::from_millis(100)));
+        server.abort();
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn low2_h2_fresh_connection_is_pooled_only_after_first_success() {
+        // Healthy connection: two sequential requests reuse one connection.
+        let (addr, accepts, server) = spawn_h2_test_origin(Duration::ZERO, Duration::ZERO).await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge)
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let resp = client
+                .get(format!("http://{}/ok", addr))
+                .send()
+                .await
+                .expect("healthy h2 request");
+            assert_eq!(resp.text().await.unwrap(), "pong");
+        }
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+
+        // First connection stalls before response headers; first request times
+        // out. It must NOT have been pooled, so the next request opens a new
+        // connection and succeeds even though the timeout is short.
+        let (addr, accepts, server) = spawn_h2_test_origin(
+            Duration::from_secs(3),
+            Duration::ZERO,
+        )
+        .await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge)
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let first = client
+            .get(format!("http://{}/stall", addr))
+            .send()
+            .await
+            .expect_err("first request must time out on slow response");
+        assert!(first.is_timeout(), "first error: {first}");
+        let second = client
+            .get(format!("http://{}/recover", addr))
+            .send()
+            .await
+            .expect("failed first request must not poison the pool");
+        assert_eq!(second.text().await.unwrap(), "pong");
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "second request must establish a fresh connection after failed first request"
+        );
+        server.abort();
+    }
 }
 
 #[cfg(feature = "decompress")]
@@ -1668,6 +1880,161 @@ mod blocking_tests {
                     err.downcast_ref::<RootCause>().is_some(),
                     path == "/timeout"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn low1_standard_source_chains_and_reader_errors_keep_typed_sources() {
+        use std::error::Error as StdError;
+
+        #[derive(Debug)]
+        struct RootCause;
+        impl std::fmt::Display for RootCause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("std-root-cause")
+            }
+        }
+        impl StdError for RootCause {}
+
+        #[derive(Debug)]
+        struct Wrapper(TimeoutError);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "std-wrapper: {}", self.0)
+            }
+        }
+        impl StdError for Wrapper {
+            fn source(&self) -> Option<&(dyn StdError + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        fn chain_has<E: StdError + 'static>(error: &(dyn StdError + 'static)) -> bool {
+            let mut current = Some(error);
+            while let Some(node) = current {
+                if node.downcast_ref::<E>().is_some() {
+                    return true;
+                }
+                current = node.source();
+            }
+            false
+        }
+
+        fn client_for_path() -> Client {
+            let handler = handler_fn(|req, _opts| async move {
+                let path = req.uri().path().to_string();
+                let err = match path.as_str() {
+                    "/timeout" => CoreError::Timeout(TimeoutError::with_source(
+                        TimeoutPhase::Body,
+                        Some(Duration::from_millis(13)),
+                        RootCause,
+                    )),
+                    "/wrapper" => CoreError::Other(Box::new(Wrapper(TimeoutError::new(
+                        TimeoutPhase::Body,
+                        Some(Duration::from_millis(13)),
+                    )))),
+                    _ => CoreError::Other(Box::new(RootCause)),
+                };
+                let body = Body::from_stream(stream::once(async move { Err(err) }));
+                Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
+            });
+            blocking_client_with(handler)
+        }
+
+        fn assert_chain<E: StdError + 'static>(
+            error: &(dyn StdError + 'static),
+            expected_type: &str,
+            class: &str,
+        ) {
+            assert!(
+                chain_has::<E>(error),
+                "{class} standard source chain lacks {expected_type}: {error}"
+            );
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        for path in ["/timeout", "/wrapper", "/other"] {
+            let client = client_for_path();
+
+            // Direct and cached blocking failures: standard Error::source() chain.
+            let resp = client.get(path).send().expect("response");
+            let first = resp.bytes().expect_err("first read fails");
+            let cached = resp.bytes().expect_err("cached read fails");
+            for (label, err) in [("first", &first), ("cached", &cached)] {
+                let std_err: &(dyn StdError + 'static) = err;
+                match path {
+                    "/timeout" => {
+                        assert_chain::<TimeoutError>(std_err, "TimeoutError", label);
+                        assert_chain::<RootCause>(std_err, "RootCause", label);
+                    }
+                    "/wrapper" => {
+                        assert_chain::<Wrapper>(std_err, "Wrapper", label);
+                        assert_chain::<TimeoutError>(std_err, "TimeoutError", label);
+                    }
+                    _ => assert_chain::<RootCause>(std_err, "RootCause", label),
+                }
+            }
+
+            // Cached failure replayed through into_body: standard source chain.
+            let body_err = rt
+                .block_on(client.get(path).send().expect("response").into_body().collect())
+                .expect_err("cached into_body error");
+            let std_body: &(dyn StdError + 'static) = &body_err;
+            match path {
+                "/timeout" => {
+                    assert_chain::<TimeoutError>(std_body, "TimeoutError", "cached-body");
+                    assert_chain::<RootCause>(std_body, "RootCause", "cached-body");
+                }
+                "/wrapper" => {
+                    assert_chain::<Wrapper>(std_body, "Wrapper", "cached-body");
+                    assert_chain::<TimeoutError>(std_body, "TimeoutError", "cached-body");
+                }
+                _ => assert_chain::<RootCause>(std_body, "RootCause", "cached-body"),
+            }
+
+            // SyncBodyReader::read preserves io::Error kind, source and nested types, both on
+            // a direct read and after a failed bytes() read has populated the cache.
+            for cached_first in [false, true] {
+                let resp = client.get(path).send().expect("response");
+                if cached_first {
+                    let _ = resp.bytes().expect_err("prime failure cache");
+                }
+                let mut reader = resp.into_reader();
+                let io_err = std::io::Read::read(&mut reader, &mut [0u8; 8])
+                    .expect_err("reader must yield the body error");
+                let label = if cached_first {
+                    "cached-reader"
+                } else {
+                    "direct-reader"
+                };
+                let std_io: &(dyn StdError + 'static) = &io_err;
+                match path {
+                    "/timeout" => {
+                        assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut, "{label}");
+                        assert!(
+                            std_io
+                                .source()
+                                .and_then(|s| s.downcast_ref::<TimeoutError>())
+                                .is_some(),
+                            "{label} io source is not TimeoutError: {io_err}"
+                        );
+                        assert_chain::<TimeoutError>(std_io, "TimeoutError", label);
+                        assert_chain::<RootCause>(std_io, "RootCause", label);
+                    }
+                    "/wrapper" => {
+                        assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut, "{label}");
+                        assert_chain::<Wrapper>(std_io, "Wrapper", label);
+                        assert_chain::<TimeoutError>(std_io, "TimeoutError", label);
+                    }
+                    _ => {
+                        assert_eq!(io_err.kind(), std::io::ErrorKind::Other, "{label}");
+                        assert_chain::<RootCause>(std_io, "RootCause", label);
+                    }
+                }
             }
         }
     }

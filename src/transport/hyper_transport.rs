@@ -926,6 +926,7 @@ impl HyperHandler {
         if use_h2 {
             #[cfg(feature = "http2")]
             {
+                let (stream, first_read) = FirstReadNotify::new(stream);
                 let handshake = hyper::client::conn::http2::Builder::new(tokio_executor())
                     .handshake(TokioIo::new(stream));
                 let (mut sender, conn) = with_connect_stage_deadline(
@@ -939,25 +940,29 @@ impl HyperHandler {
                 tokio::spawn(async move {
                     let _ = conn.await;
                 });
-                // HTTP/2 connection establishment completes only once the
-                // server's initial SETTINGS have been processed; bound that
-                // readiness wait by the connect-stage deadline.
-                with_connect_stage_deadline(sender.ready(), total_deadline, opts, connect_deadline)
-                    .await?
-                    .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
-                self.manual_pool.put_h2(key, sender.clone());
-                // On a fresh HTTP/2 connection, waiting for the response also
-                // covers the protocol readiness / SETTINGS exchange, which
-                // belongs to the connect stage. Reused pooled senders below
-                // are bounded by the total timeout instead.
-                let result = with_connect_stage_deadline(
-                    sender.send_request(prepared),
+                // `handshake` only writes the client preface and `ready()` is
+                // immediately true; HTTP/2 connection establishment completes
+                // when the server's initial connection preface/SETTINGS
+                // arrives and is read by the connection task. Bound that read
+                // by the connect-stage deadline, but keep the subsequent
+                // response-head wait under the total timeout only.
+                with_connect_stage_deadline(
+                    first_read.notified(),
                     total_deadline,
                     opts,
                     connect_deadline,
                 )
                 .await?;
+                // Waiting for response headers is not part of connection
+                // establishment: only the total timeout bounds it. The
+                // connection is put into the pool only after the first
+                // request succeeded, so a failed handshake/send never leaves
+                // an unusable sender behind for later requests.
+                let result =
+                    with_total_deadline(sender.send_request(prepared), total_deadline, opts)
+                        .await?;
                 let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+                self.manual_pool.put_h2(key, sender.clone());
                 Ok(response.map(TransportBody::direct))
             }
             #[cfg(not(feature = "http2"))]
@@ -1296,6 +1301,88 @@ impl tokio::io::AsyncWrite for ManualStream {
     }
 }
 
+/// Stream adapter that signals once the peer has sent any bytes.
+///
+/// HTTP/2's client handshake and `SendRequest::ready()` both complete without
+/// waiting for the server connection preface (the initial `SETTINGS` frame).
+/// This adapter wakes a `Notify` on the first non-empty read so the transport
+/// can bound server connection establishment with `connect_timeout` without
+/// counting response-head latency against that timeout.
+#[cfg(feature = "http2")]
+struct FirstReadNotify<S> {
+    inner: S,
+    notify: Arc<tokio::sync::Notify>,
+    signalled: bool,
+}
+
+#[cfg(feature = "http2")]
+impl<S> FirstReadNotify<S> {
+    fn new(inner: S) -> (Self, Arc<tokio::sync::Notify>) {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        (
+            Self {
+                inner,
+                notify: notify.clone(),
+                signalled: false,
+            },
+            notify,
+        )
+    }
+}
+
+#[cfg(feature = "http2")]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstReadNotify<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let filled_before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if !this.signalled && buf.filled().len() > filled_before {
+                    this.signalled = true;
+                    this.notify.notify_one();
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FirstReadNotify<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StageDeadline {
     at: Instant,
@@ -1303,6 +1390,16 @@ struct StageDeadline {
     duration: Option<Duration>,
 }
 
+/// Choose the earliest deadline for an operation that belongs to the
+/// connection-establishment stage (TCP connect, CONNECT tunnel, TLS/HTTP
+/// handshake/readiness).
+///
+/// If the total timeout is shorter than `connect_timeout`, the earlier total
+/// deadline wins and its duration is reported, while the phase remains
+/// [`TimeoutPhase::Connect`] because this wait is still part of establishing
+/// the connection. Waits that are not part of connection establishment (for
+/// example response headers) use [`with_total_deadline`] and report
+/// [`TimeoutPhase::ResponseHead`].
 fn stage_deadline(
     total_deadline: Option<Instant>,
     total_duration: Option<Duration>,

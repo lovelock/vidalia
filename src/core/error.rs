@@ -42,7 +42,13 @@ impl fmt::Display for SharedSource {
 
 impl StdError for SharedSource {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.0.source()
+        // Expose the wrapped error as the next source node so callers that
+        // walk the standard `std::error::Error::source()` chain can downcast
+        // to the original concrete error type (for example `RootCause` or
+        // `TimeoutError`). The previous implementation skipped this node by
+        // returning `self.0.source()`, which made the wrapped type unreachable
+        // through standard error-chain traversal.
+        Some(self.0.as_ref())
     }
 }
 
