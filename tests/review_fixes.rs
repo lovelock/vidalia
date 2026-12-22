@@ -1920,6 +1920,288 @@ mod network_tests {
         );
         server.abort();
     }
+
+    async fn expect_cancel_pending<F: std::future::Future>(
+        fut: F,
+        ready: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        let mut fut = Box::pin(fut);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = ready.recv() => {}
+                _ = &mut fut => panic!("request completed before cancellation"),
+            }
+        })
+        .await
+        .expect("server never reached the expected pending state");
+        drop(fut);
+    }
+
+    async fn expect_server_closed(
+        closed: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(1), closed.recv())
+            .await
+            .expect("server did not observe socket close after cancellation")
+            .expect("server close signal channel ended");
+    }
+
+    async fn wait_for_eof<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) {
+        let mut tmp = [0u8; 1024];
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "http2")]
+    async fn spawn_h2_wait_origin(
+        wait_for_headers: bool,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let ready_tx = ready_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    // Wait for the client's HTTP/2 preface so the request is
+                    // definitely past TLS/connect and in the manual path.
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => received.extend_from_slice(&tmp[..n]),
+                        }
+                        if received.windows(4).any(|w| w == b"PRI ") {
+                            break;
+                        }
+                    }
+                    if wait_for_headers {
+                        if stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.is_err() {
+                            return;
+                        }
+                        if stream.flush().await.is_err() {
+                            return;
+                        }
+                        while !client_sent_h2_headers(&received) {
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => received.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                    } else {
+                        // Incomplete SETTINGS header: connection is not ready.
+                        if stream.write_all(&[0, 0]).await.is_err() {
+                            return;
+                        }
+                        if stream.flush().await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = ready_tx.send(());
+                    wait_for_eof(&mut stream).await;
+                    let _ = closed_tx.send(());
+                });
+            }
+        });
+        (addr, ready_rx, closed_rx, accepts, server)
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn r6_1_cancelled_send_closes_h2_connections_without_pool_residue() {
+        // Cancel while waiting for the initial SETTINGS frame (readiness).
+        let (addr, mut ready, mut closed, accepts, server) = spawn_h2_wait_origin(false).await;
+        let client = h2_prior_client(Some(Duration::from_secs(2)), None);
+        for i in 0..3 {
+            expect_cancel_pending(
+                client.get(format!("http://{}/cancel-ready-{i}", addr)).send(),
+                &mut ready,
+            )
+            .await;
+            expect_server_closed(&mut closed).await;
+        }
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "cancelled connections must not be pooled and reused"
+        );
+        server.abort();
+
+        // Cancel while waiting for response headers after the connection was
+        // established (complete server SETTINGS, client HEADERS sent).
+        let (addr, mut ready, mut closed, accepts, server) = spawn_h2_wait_origin(true).await;
+        let client = h2_prior_client(Some(Duration::from_secs(2)), None);
+        expect_cancel_pending(
+            client.get(format!("http://{}/cancel-headers", addr)).send(),
+            &mut ready,
+        )
+        .await;
+        expect_server_closed(&mut closed).await;
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[cfg(all(feature = "http2", feature = "rustls-tls"))]
+    async fn spawn_tls_h2_wait_origin() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        JoinHandle<()>,
+    ) {
+        let cert = rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(&include_bytes!("fixtures/key.der")[..]),
+        );
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let ready_tx = ready_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+                        return;
+                    }
+                    let mut tmp = [0u8; 1024];
+                    match tls.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    if tls.write_all(&[0, 0]).await.is_err() {
+                        return;
+                    }
+                    let _ = tls.flush().await;
+                    let _ = ready_tx.send(());
+                    wait_for_eof(&mut tls).await;
+                    let _ = closed_tx.send(());
+                });
+            }
+        });
+        (addr, ready_rx, closed_rx, server)
+    }
+
+    #[cfg(all(feature = "http2", feature = "rustls-tls"))]
+    #[tokio::test]
+    async fn r6_1_cancelled_send_closes_tls_h2_connection() {
+        let (addr, mut ready, mut closed, server) = spawn_tls_h2_wait_origin().await;
+        let client = AsyncClient::builder()
+            .http_version(HttpVersionPreference::Http2PriorKnowledge)
+            .tls_ca_cert_der(&include_bytes!("fixtures/ca.der")[..])
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        expect_cancel_pending(
+            client
+                .get(format!("https://127.0.0.1:{}/cancel-tls", addr.port()))
+                .send(),
+            &mut ready,
+        )
+        .await;
+        expect_server_closed(&mut closed).await;
+        server.abort();
+    }
+
+    async fn spawn_h1_wait_origin() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ready_tx = ready_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let _head = read_head(&mut stream).await;
+                    let _ = ready_tx.send(());
+                    wait_for_eof(&mut stream).await;
+                    let _ = closed_tx.send(());
+                });
+            }
+        });
+        (addr, ready_rx, closed_rx, server)
+    }
+
+    #[tokio::test]
+    async fn r6_1_cancelled_send_closes_h1_connection() {
+        let (addr, mut ready, mut closed, server) = spawn_h1_wait_origin().await;
+        let client = AsyncClient::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        expect_cancel_pending(
+            client.get(format!("http://{}/cancel-h1", addr)).send(),
+            &mut ready,
+        )
+        .await;
+        expect_server_closed(&mut closed).await;
+        server.abort();
+    }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn r6_1_cancelled_send_closes_proxy_connection() {
+        let (proxy_addr, mut ready, mut closed, server) = spawn_h1_wait_origin().await;
+        let proxy = vidalia::ProxyConfig::new(format!("http://{proxy_addr}")).unwrap();
+        let client = AsyncClient::builder()
+            .proxy(proxy)
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        expect_cancel_pending(
+            client.get("http://cancelled-target.invalid/r6").send(),
+            &mut ready,
+        )
+        .await;
+        expect_server_closed(&mut closed).await;
+        server.abort();
+    }
 }
 
 #[cfg(feature = "decompress")]
@@ -2662,6 +2944,93 @@ mod blocking_tests {
             current = node.source();
         }
         assert!(!saw_http_status_error);
+    }
+
+    #[test]
+    fn r6_2_sourceless_typed_errors_do_not_gain_fake_snapshot_source() {
+        use std::error::Error as _;
+        use vidalia::core::error::{
+            BodyError, BuilderError, ConnectError, DecodeError, InvalidRequest, ProxyError,
+            TlsError, TooManyRedirects,
+        };
+
+        fn client_for_path() -> Client {
+            let handler = handler_fn(|req, _opts| async move {
+                let path = req.uri().path().trim_start_matches('/').to_string();
+                let err = match path.as_str() {
+                    "builder" => CoreError::Builder(BuilderError::new("r6-builder")),
+                    "invalid" => CoreError::InvalidRequest(InvalidRequest::new("r6-invalid")),
+                    "connect" => CoreError::Connect(ConnectError::new("r6-connect")),
+                    "timeout" => CoreError::Timeout(TimeoutError::new(
+                        TimeoutPhase::Body,
+                        Some(Duration::from_millis(13)),
+                    )),
+                    "tls" => CoreError::Tls(TlsError::new("r6-tls")),
+                    "proxy" => CoreError::Proxy(ProxyError::new("r6-proxy")),
+                    "decode" => CoreError::Decode(DecodeError::new("r6-decode")),
+                    "body" => CoreError::Body(BodyError::new("r6-body")),
+                    "redirect" => CoreError::Redirect(TooManyRedirects::new(3)),
+                    _ => CoreError::Body(BodyError::new("r6-other")),
+                };
+                let body = Body::from_stream(stream::once(async move { Err(err) }));
+                Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
+            });
+            blocking_client_with(handler)
+        }
+
+        fn assert_no_duplicate_or_fake_source(err: &Error, label: &str) {
+            assert!(err.source().is_some(), "{label}: outer source missing");
+            let mut texts = Vec::new();
+            let mut current = err.source();
+            let mut hops = 0usize;
+            while let Some(node) = current {
+                hops += 1;
+                assert!(hops <= 8, "{label}: source chain too deep");
+                texts.push(node.to_string());
+                current = node.source();
+            }
+            assert_eq!(texts.len(), 1, "{label}: fake source node in {texts:?}");
+            for pair in texts.windows(2) {
+                assert_ne!(pair[0], pair[1], "{label}: duplicate adjacent source node");
+            }
+            let inner = err.source().unwrap();
+            assert!(inner.source().is_none(), "{label}: typed inner gained source");
+        }
+
+        for path in [
+            "builder",
+            "invalid",
+            "connect",
+            "timeout",
+            "tls",
+            "proxy",
+            "decode",
+            "body",
+            "redirect",
+        ] {
+            let client = client_for_path();
+            let resp = client.get(format!("/{path}")).send().expect("response");
+            let first = resp.bytes().expect_err("first read fails");
+            let cached = resp.bytes().expect_err("cached read fails");
+            for (label, err) in [("first", &first), ("cached", &cached)] {
+                let label = format!("{path}/{label}");
+                assert_no_duplicate_or_fake_source(err, &label);
+                match path {
+                    "builder" => assert!(err.is::<BuilderError>(), "{label}: {err}"),
+                    "invalid" => assert!(err.is::<InvalidRequest>(), "{label}: {err}"),
+                    "connect" => assert!(err.is::<ConnectError>(), "{label}: {err}"),
+                    "timeout" => assert!(err.is::<TimeoutError>(), "{label}: {err}"),
+                    "tls" => assert!(err.is::<TlsError>(), "{label}: {err}"),
+                    "proxy" => assert!(err.is::<ProxyError>(), "{label}: {err}"),
+                    "decode" => assert!(err.is::<DecodeError>(), "{label}: {err}"),
+                    "body" => assert!(err.is::<BodyError>(), "{label}: {err}"),
+                    "redirect" => {
+                        assert!(err.is::<TooManyRedirects>() || err.is::<BodyError>(), "{label}: {err}")
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 }
 

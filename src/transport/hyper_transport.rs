@@ -2,8 +2,10 @@
 //! progress and statistics.
 
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::pin::Pin;
+#[cfg(feature = "http2")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -343,6 +345,40 @@ impl ManualPool {
     }
 }
 
+/// Owns a spawned connection-driving task for a freshly established manual
+/// connection. Dropping the guard aborts the task, so cancelling a request
+/// future at any await point closes the underlying socket instead of leaving
+/// a detached driver running. Once the connection has been handed to the pool
+/// (or is otherwise meant to outlive the request future), the guard is
+/// disarmed and the task continues independently.
+struct ConnTaskGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ConnTaskGuard {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.handle.take();
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for ConnTaskGuard {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 struct H1Return {
     sender: Option<hyper::client::conn::http1::SendRequest<HyperBody>>,
     pool: Arc<ManualPool>,
@@ -362,6 +398,7 @@ impl H1Return {
 struct TransportBody {
     inner: hyper::body::Incoming,
     h1_return: Option<H1Return>,
+    conn_guard: Option<ConnTaskGuard>,
 }
 
 impl TransportBody {
@@ -369,6 +406,7 @@ impl TransportBody {
         Self {
             inner,
             h1_return: None,
+            conn_guard: None,
         }
     }
 
@@ -376,6 +414,19 @@ impl TransportBody {
         Self {
             inner,
             h1_return: Some(h1_return),
+            conn_guard: None,
+        }
+    }
+
+    fn with_h1_owned(
+        inner: hyper::body::Incoming,
+        h1_return: H1Return,
+        conn_guard: ConnTaskGuard,
+    ) -> Self {
+        Self {
+            inner,
+            h1_return: Some(h1_return),
+            conn_guard: Some(conn_guard),
         }
     }
 
@@ -386,11 +437,17 @@ impl TransportBody {
         if let Some(ret) = self.h1_return.take() {
             ret.finish();
         }
+        if let Some(mut guard) = self.conn_guard.take() {
+            guard.disarm();
+        }
     }
 
     /// Drop the sender without returning it to the pool.
     fn discard_connection(&mut self) {
         self.h1_return = None;
+        if let Some(mut guard) = self.conn_guard.take() {
+            guard.abort();
+        }
     }
 }
 
@@ -409,11 +466,17 @@ impl HttpBody for TransportBody {
                 if let Some(ret) = this.h1_return.take() {
                     ret.finish();
                 }
+                if let Some(mut guard) = this.conn_guard.take() {
+                    guard.disarm();
+                }
             }
             Poll::Ready(Some(Err(_))) => {
                 // A protocol/body error usually means the connection is not
                 // reusable; dropping the sender closes it.
                 this.h1_return = None;
+                if let Some(mut guard) = this.conn_guard.take() {
+                    guard.abort();
+                }
             }
             _ => {}
         }
@@ -953,8 +1016,8 @@ impl HyperHandler {
                         Err(e) => conn_preface
                             .mark_if_pending(PrefaceOutcome::ConnectionFailed(e.to_string())),
                     }
-                    result
                 });
+                let mut conn_guard = ConnTaskGuard::new(conn_task);
                 // `handshake` only writes the client preface and `ready()` is
                 // immediately true; HTTP/2 connection establishment completes
                 // when the server's complete initial SETTINGS frame has been
@@ -964,46 +1027,26 @@ impl HyperHandler {
                 // response-head wait is not part of connection establishment:
                 // only the total timeout bounds it. The connection is put into
                 // the pool only after the first request succeeded, so a failed
-                // handshake/send never leaves an unusable sender behind.
-                let readiness = match with_connect_stage_deadline(
+                // handshake/send never leaves an unusable sender behind. The
+                // guard aborts the driver if this future is dropped/cancelled
+                // at any await point before a successful handoff.
+                let readiness = with_connect_stage_deadline(
                     preface.wait(),
                     total_deadline,
                     opts,
                     connect_deadline,
                 )
-                .await
-                {
-                    Ok(readiness) => readiness,
-                    Err(err) => {
-                        conn_task.abort();
-                        return Err(err);
-                    }
-                };
-                if let Err(err) = readiness {
-                    conn_task.abort();
-                    return Err(err);
-                }
-                let result = match with_total_deadline(
+                .await?;
+                readiness?;
+                let result = with_total_deadline(
                     sender.send_request(prepared),
                     total_deadline,
                     opts,
                 )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(err) => {
-                        conn_task.abort();
-                        return Err(err);
-                    }
-                };
-                let response = match result {
-                    Ok(response) => response,
-                    Err(e) => {
-                        conn_task.abort();
-                        return Err(map_manual_exchange_error(e, forward_proxy));
-                    }
-                };
+                .await?;
+                let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
                 self.manual_pool.put_h2(key, sender.clone());
+                conn_guard.disarm();
                 Ok(response.map(TransportBody::direct))
             }
             #[cfg(not(feature = "http2"))]
@@ -1020,9 +1063,10 @@ impl HyperHandler {
             )
             .await?
             .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
-            tokio::spawn(async move {
+            let conn_task = tokio::spawn(async move {
                 let _ = conn.await;
             });
+            let conn_guard = ConnTaskGuard::new(conn_task);
             let result =
                 with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
             let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
@@ -1031,7 +1075,8 @@ impl HyperHandler {
                 pool: self.manual_pool.clone(),
                 key,
             };
-            Ok(response.map(move |inner| TransportBody::with_h1(inner, h1_return)))
+            Ok(response
+                .map(move |inner| TransportBody::with_h1_owned(inner, h1_return, conn_guard)))
         }
     }
 
@@ -1383,6 +1428,7 @@ struct PrefaceState {
 struct PrefaceShared {
     state: Mutex<PrefaceState>,
     notify: tokio::sync::Notify,
+    finished: AtomicBool,
 }
 
 #[cfg(feature = "http2")]
@@ -1394,15 +1440,24 @@ impl PrefaceShared {
                 buffer: Vec::new(),
             }),
             notify: tokio::sync::Notify::new(),
+            finished: AtomicBool::new(false),
         }
     }
 
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
     fn mark_if_pending(&self, outcome: PrefaceOutcome) {
+        if self.is_finished() {
+            return;
+        }
         let marked = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.outcome.is_none() {
                 state.outcome = Some(outcome);
                 state.buffer.clear();
+                self.finished.store(true, Ordering::Release);
                 true
             } else {
                 false
@@ -1414,9 +1469,13 @@ impl PrefaceShared {
     }
 
     fn observe(&self, data: &[u8]) {
+        if self.is_finished() {
+            return;
+        }
         let outcome = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.outcome.is_some() {
+                self.finished.store(true, Ordering::Release);
                 return;
             }
             state.buffer.extend_from_slice(data);
@@ -1468,6 +1527,7 @@ impl PrefaceShared {
             if let Some(out) = outcome.clone() {
                 state.outcome = Some(out.clone());
                 state.buffer.clear();
+                self.finished.store(true, Ordering::Release);
                 Some(out)
             } else {
                 None
@@ -1540,6 +1600,15 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstReadNotify<S
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            // A zero-capacity read buffer is not EOF: `ReadBuf::filled`
+            // cannot grow, so observing the inner stream would misclassify
+            // this as a closed connection.
+            return Poll::Ready(Ok(()));
+        }
+        if this.preface.is_finished() {
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
         let filled_before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
@@ -2695,5 +2764,66 @@ mod round3_unit_tests {
             "unexpected error: {err}"
         );
         writer.abort();
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn r6_3_zero_capacity_read_is_not_eof_and_post_ready_reads_bypass_parser() {
+        use tokio::io::{AsyncRead as _, AsyncWriteExt as _};
+
+        // A zero-capacity ReadBuf cannot accept bytes from the inner stream.
+        // poll_read must not classify those zero new bytes as EOF / Closed.
+        let (mut notify, preface) = FirstReadNotify::new(tokio::io::empty());
+        let mut empty = [];
+        let mut zero_buf = tokio::io::ReadBuf::new(&mut empty);
+        std::future::poll_fn(|cx| Pin::new(&mut notify).poll_read(cx, &mut zero_buf))
+            .await
+            .expect("zero-capacity read succeeds");
+        assert!(!preface.is_finished(), "zero-capacity read must not finish preface");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), preface.wait())
+                .await
+                .is_err(),
+            "zero-capacity read must not observe EOF/Closed"
+        );
+        let mut byte = [0u8; 1];
+        let mut normal_buf = tokio::io::ReadBuf::new(&mut byte);
+        std::future::poll_fn(|cx| Pin::new(&mut notify).poll_read(cx, &mut normal_buf))
+            .await
+            .expect("EOF read succeeds");
+        assert!(preface.is_finished(), "real EOF must finish preface");
+        let err = preface.wait().await.expect_err("EOF must wake waiter as Closed");
+        assert!(err.to_string().contains("connection closed"), "unexpected error: {err}");
+
+        // Once a valid initial SETTINGS frame marks readiness, later reads go
+        // straight to the inner stream without invoking observe()/locking.
+        let (client, mut server) = tokio::io::duplex(64);
+        let (mut notify, preface) = FirstReadNotify::new(client);
+        server
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut settings = [0u8; 9];
+        let mut settings_buf = tokio::io::ReadBuf::new(&mut settings);
+        std::future::poll_fn(|cx| Pin::new(&mut notify).poll_read(cx, &mut settings_buf))
+            .await
+            .expect("settings read succeeds");
+        assert_eq!(settings_buf.filled(), &[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        assert!(preface.is_finished(), "valid SETTINGS must finish preface");
+        preface.wait().await.expect("ready preface");
+        server.write_all(b"hello").await.unwrap();
+        let mut hello = [0u8; 5];
+        let mut hello_buf = tokio::io::ReadBuf::new(&mut hello);
+        std::future::poll_fn(|cx| Pin::new(&mut notify).poll_read(cx, &mut hello_buf))
+            .await
+            .expect("post-ready read succeeds");
+        assert_eq!(hello_buf.filled(), b"hello");
+        let state = preface.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            state.buffer.is_empty(),
+            "post-ready reads must not be observed/buffered: {:?}",
+            state.buffer
+        );
+        drop(state);
     }
 }

@@ -347,39 +347,11 @@ impl std::fmt::Display for HttpStatusError {
 
 impl std::error::Error for HttpStatusError {}
 
-#[derive(Clone, Debug)]
-struct SnapshotError {
-    message: String,
-    source: Option<Box<SnapshotError>>,
-}
-
-impl SnapshotError {
-    fn capture(error: &(dyn StdError + 'static)) -> Self {
-        Self {
-            message: error.to_string(),
-            source: error.source().map(|source| Box::new(Self::capture(source))),
-        }
-    }
-}
-
-impl std::fmt::Display for SnapshotError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl StdError for SnapshotError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.source.as_deref().map(|e| e as &(dyn StdError + 'static))
-    }
-}
-
 #[derive(Clone)]
 struct CachedFailure {
     kind: CachedFailureKind,
     message: String,
     source: Option<SharedSource>,
-    snapshot: Option<SnapshotError>,
 }
 
 #[derive(Clone, Copy)]
@@ -396,38 +368,30 @@ enum CachedFailureKind {
 }
 
 impl CachedFailure {
-    fn build(
-        kind: CachedFailureKind,
-        message: String,
-        source: Option<SharedSource>,
-        snapshot: Option<SnapshotError>,
-    ) -> Self {
-        let snapshot = if source.is_some() { None } else { snapshot };
+    fn build(kind: CachedFailureKind, message: String, source: Option<SharedSource>) -> Self {
         Self {
             kind,
             message,
             source,
-            snapshot,
         }
     }
 
     fn from_blocking_owned(err: Error) -> Self {
-        let snapshot = err.source().map(SnapshotError::capture);
         match err {
             Error::Builder(e) => {
                 let message = e.to_string();
                 let source = e.into_source().map(SharedSource::new);
-                Self::build(CachedFailureKind::Builder, message, source, snapshot)
+                Self::build(CachedFailureKind::Builder, message, source)
             }
             Error::InvalidRequest(e) => {
                 let message = e.to_string();
                 let source = e.into_source().map(SharedSource::new);
-                Self::build(CachedFailureKind::InvalidRequest, message, source, snapshot)
+                Self::build(CachedFailureKind::InvalidRequest, message, source)
             }
             Error::Connect(e) => {
                 let message = e.to_string();
                 let source = e.into_source().map(SharedSource::new);
-                Self::build(CachedFailureKind::Connect, message, source, snapshot)
+                Self::build(CachedFailureKind::Connect, message, source)
             }
             Error::Timeout(t) => {
                 let message = t.to_string();
@@ -436,35 +400,35 @@ impl CachedFailure {
                     duration: t.duration(),
                 };
                 let source = t.into_source().map(SharedSource::new);
-                Self::build(kind, message, source, snapshot)
+                Self::build(kind, message, source)
             }
             Error::Tls(e) => {
                 let message = e.to_string();
                 let source = e.into_source().map(SharedSource::new);
-                Self::build(CachedFailureKind::Tls, message, source, snapshot)
+                Self::build(CachedFailureKind::Tls, message, source)
             }
             Error::Proxy(e) => {
                 let message = e.to_string();
                 let source = e.into_source().map(SharedSource::new);
-                Self::build(CachedFailureKind::Proxy, message, source, snapshot)
+                Self::build(CachedFailureKind::Proxy, message, source)
             }
             Error::Redirect(e) => {
                 let message = e.to_string();
-                Self::build(CachedFailureKind::Body, message, None, snapshot)
+                Self::build(CachedFailureKind::Body, message, None)
             }
             Error::HttpStatus(e) => {
                 let message = e.to_string();
-                Self::build(CachedFailureKind::Body, message, None, snapshot)
+                Self::build(CachedFailureKind::Body, message, None)
             }
             Error::Decode(e) => {
                 let message = e.to_string();
                 let source = e.into_source().map(SharedSource::new);
-                Self::build(CachedFailureKind::Decode, message, source, snapshot)
+                Self::build(CachedFailureKind::Decode, message, source)
             }
             Error::Body(e) => {
                 let message = e.to_string();
                 let source = e.into_source().map(SharedSource::new);
-                Self::build(CachedFailureKind::Body, message, source, snapshot)
+                Self::build(CachedFailureKind::Body, message, source)
             }
             Error::Other(e) => {
                 let message = e.to_string();
@@ -472,17 +436,13 @@ impl CachedFailure {
                     CachedFailureKind::Other,
                     message,
                     Some(SharedSource::new(e)),
-                    snapshot,
                 )
             }
         }
     }
 
     fn replay_source(&self) -> Option<BoxError> {
-        if let Some(source) = &self.source {
-            return Some(Box::new(source.clone()));
-        }
-        self.snapshot
+        self.source
             .as_ref()
             .map(|source| Box::new(source.clone()) as BoxError)
     }
@@ -527,10 +487,7 @@ impl CachedFailure {
             }),
             CachedFailureKind::Other => match &self.source {
                 Some(source) => Error::Other(Box::new(source.clone())),
-                None => match &self.snapshot {
-                    Some(source) => Error::Other(Box::new(source.clone())),
-                    None => Error::Other(Box::new(BodyError::new(msg))),
-                },
+                None => Error::Other(Box::new(BodyError::new(msg))),
             },
         }
     }
@@ -576,10 +533,7 @@ impl CachedFailure {
             }),
             CachedFailureKind::Other => match &self.source {
                 Some(source) => CoreError::Other(Box::new(source.clone())),
-                None => match &self.snapshot {
-                    Some(source) => CoreError::Other(Box::new(source.clone())),
-                    None => CoreError::Other(Box::new(BodyError::new(msg))),
-                },
+                None => CoreError::Other(Box::new(BodyError::new(msg))),
             },
         }
     }
