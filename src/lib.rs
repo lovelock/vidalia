@@ -45,6 +45,10 @@ pub use core::options::{
 pub use core::request::Request;
 pub use util::QueryPairs;
 
+/// Common HTTP header name constants (re-exported from `http::header` plus
+/// additional widely used `X-*` names).
+pub use util::headers as header;
+
 pub use client::AsyncClient;
 pub use client::AsyncRequestBuilder;
 

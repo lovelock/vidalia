@@ -134,6 +134,36 @@ required-features = ["blocking"]
 name = "mock"
 path = "examples/mock.rs"
 
+[[example]]
+name = "request_builder"
+path = "examples/request_builder.rs"
+required-features = ["blocking", "json"]
+
+[[example]]
+name = "onion"
+path = "examples/onion.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "pipeline"
+path = "examples/pipeline.rs"
+required-features = ["blocking", "retry", "redirect", "cookies"]
+
+[[example]]
+name = "streaming"
+path = "examples/streaming.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "multipart"
+path = "examples/multipart.rs"
+required-features = ["blocking", "multipart"]
+
+[[example]]
+name = "decompress"
+path = "examples/decompress.rs"
+required-features = ["blocking", "decompress"]
+
 [[bench]]
 name = "pipeline"
 path = "benches/pipeline.rs"
