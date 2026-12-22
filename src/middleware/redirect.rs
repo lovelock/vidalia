@@ -15,7 +15,7 @@ use crate::core::options::Options;
 use crate::core::request::Request;
 use crate::core::response::Response;
 use crate::core::stack::{Middleware, Next};
-use crate::middleware::http_errors::FinalRequestInfo;
+use crate::middleware::http_errors::FinalRequestSlot;
 use crate::util::headers::insert_basic_auth;
 use crate::util::uri::extract_userinfo;
 
@@ -228,11 +228,8 @@ impl Middleware for Redirect {
 
             let Some(location) = location else {
                 let mut resp = resp;
-                if opts.http_errors {
-                    resp.extensions_mut().insert(FinalRequestInfo {
-                        method: method.clone(),
-                        uri: uri.clone(),
-                    });
+                if let Some(slot) = extensions.get::<FinalRequestSlot>() {
+                    slot.set(method.clone(), uri.clone());
                 }
                 if !hops.is_empty() {
                     resp.extensions_mut()
@@ -289,7 +286,9 @@ impl Middleware for Redirect {
                 strip_host_headers(&mut next_headers);
             }
             if let Some((username, password)) = next_userinfo {
-                insert_basic_auth(&mut next_headers, &username, Some(&password))?;
+                if !next_headers.contains_key(AUTHORIZATION) {
+                    insert_basic_auth(&mut next_headers, &username, Some(&password))?;
+                }
             }
 
             let next_body = if drop_body {

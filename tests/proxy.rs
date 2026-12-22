@@ -803,3 +803,72 @@ async fn r7_host_header_includes_non_default_port_for_http_443() {
     );
     handle.abort();
 }
+
+#[tokio::test]
+async fn r13_manual_exchange_error_preserves_source() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_head(&mut stream).await;
+                let _ = stream
+                    .write_all(b"this is not a valid HTTP response\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://127.0.0.1:{}", addr.port())).unwrap())
+        .build()
+        .unwrap();
+    let err = client
+        .get("http://127.0.0.1:9/path")
+        .send()
+        .await
+        .expect_err("malformed proxy response must fail");
+    assert!(err.is::<ProxyError>(), "expected ProxyError, got {err}");
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "manual exchange error lost its source: {err}"
+    );
+    assert!(
+        err.to_string().contains("exchange failed"),
+        "unexpected error: {err}"
+    );
+    server.abort();
+}
+
+#[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+#[tokio::test]
+async fn r13_connect_tunnel_exchange_error_preserves_source() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = read_head(&mut stream).await;
+        drop(stream);
+    });
+    let client = AsyncClient::builder()
+        .proxy(ProxyConfig::new(format!("http://127.0.0.1:{}", addr.port())).unwrap())
+        .verify_tls(false)
+        .build()
+        .unwrap();
+    let err = client
+        .get("https://127.0.0.1:9/secure")
+        .send()
+        .await
+        .expect_err("drop during CONNECT must fail");
+    assert!(err.is::<ProxyError>(), "expected ProxyError, got {err}");
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "CONNECT exchange error lost its source: {err}"
+    );
+    server.abort();
+}

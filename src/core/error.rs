@@ -2,6 +2,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::{Method, StatusCode, Uri};
@@ -10,6 +11,40 @@ use crate::core::response::Response;
 
 /// Boxed error type used for sources and user custom errors.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
+
+/// A cloneable, thread-safe error source that keeps the original concrete
+/// error alive so downcast checks can still recover its type.
+#[derive(Clone)]
+pub(crate) struct SharedSource(Arc<dyn StdError + Send + Sync>);
+
+impl SharedSource {
+    #[cfg_attr(not(feature = "blocking"), allow(dead_code))]
+    pub(crate) fn new(error: BoxError) -> Self {
+        Self(Arc::from(error))
+    }
+
+    pub(crate) fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
+        self.0.downcast_ref::<E>()
+    }
+}
+
+impl fmt::Debug for SharedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SharedSource").field(&self.0.to_string()).finish()
+    }
+}
+
+impl fmt::Display for SharedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl StdError for SharedSource {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0.source()
+    }
+}
 
 /// Convenient result alias. `E` defaults to the core pipeline error.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -46,6 +81,11 @@ macro_rules! simple_error {
             /// The message carried by this error.
             pub fn message(&self) -> &str {
                 &self.message
+            }
+
+            #[cfg_attr(not(feature = "blocking"), allow(dead_code))]
+            pub(crate) fn into_source(self) -> Option<BoxError> {
+                self.source
             }
         }
 
@@ -159,6 +199,11 @@ impl TimeoutError {
     /// The configured timeout duration, if known.
     pub fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    #[cfg_attr(not(feature = "blocking"), allow(dead_code))]
+    pub(crate) fn into_source(self) -> Option<BoxError> {
+        self.source
     }
 }
 
@@ -406,6 +451,11 @@ impl Error {
         while let Some(err) = current {
             if let Some(found) = err.downcast_ref::<E>() {
                 return Some(found);
+            }
+            if let Some(shared) = err.downcast_ref::<SharedSource>() {
+                if let Some(found) = shared.downcast_ref::<E>() {
+                    return Some(found);
+                }
             }
             current = err.source();
         }

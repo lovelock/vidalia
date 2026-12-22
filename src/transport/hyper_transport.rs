@@ -11,14 +11,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use futures_util::stream;
-use futures_util::{StreamExt, TryStreamExt};
 use http::{
     HeaderMap, HeaderValue, Method, Request as HttpRequest, Response as HttpResponse, StatusCode, Uri,
     Version,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 
 use crate::core::body::Body;
@@ -137,11 +134,34 @@ struct ManualKey {
     http_version: HttpVersionPreference,
 }
 
-#[derive(Default)]
+/// Maximum number of keys retained in the manual connection pool.
+const MANUAL_POOL_MAX_KEYS: usize = 16;
+/// Maximum number of idle HTTP/1.1 (or HTTP/2 clone) handles per key.
+const MANUAL_POOL_MAX_IDLE_PER_KEY: usize = 4;
+/// Idle connections older than this are swept on pool access.
+const MANUAL_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct ManualIdle<S> {
+    sender: S,
+    idle_since: Instant,
+}
+
 struct ManualPoolEntry {
-    h1: Vec<hyper::client::conn::http1::SendRequest<HyperBody>>,
+    h1: Vec<ManualIdle<hyper::client::conn::http1::SendRequest<HyperBody>>>,
     #[cfg(feature = "http2")]
-    h2: Vec<hyper::client::conn::http2::SendRequest<HyperBody>>,
+    h2: Vec<ManualIdle<hyper::client::conn::http2::SendRequest<HyperBody>>>,
+    last_used: Instant,
+}
+
+impl Default for ManualPoolEntry {
+    fn default() -> Self {
+        Self {
+            h1: Vec::new(),
+            #[cfg(feature = "http2")]
+            h2: Vec::new(),
+            last_used: Instant::now(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,40 +189,40 @@ impl ManualPool {
         #[cfg(feature = "http2")]
         let allow_h2 = force_http2 || opts.http_version.allows_http2();
         #[cfg(not(feature = "http2"))]
-        let allow_h2 = {
-            let _ = force_http2;
-            false
-        };
+        let _ = force_http2;
         let allow_h1 = !opts.http_version.is_http2_only() && !force_http2;
+        let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::sweep_locked(&mut guard, now);
+
         let entry = guard.get_mut(key)?;
+        entry.last_used = now;
 
         #[cfg(feature = "http2")]
         if allow_h2 {
-            while let Some(sender) = entry.h2.last() {
-                if sender.is_closed() {
-                    entry.h2.pop();
-                } else {
-                    return Some(PooledManual::H2(sender.clone()));
+            for idx in (0..entry.h2.len()).rev() {
+                if entry.h2[idx].sender.is_closed() {
+                    entry.h2.remove(idx);
+                    continue;
                 }
+                entry.h2[idx].idle_since = now;
+                return Some(PooledManual::H2(entry.h2[idx].sender.clone()));
             }
         }
 
         if allow_h1 {
-            while let Some(sender) = entry.h1.pop() {
-                if !sender.is_closed() {
+            while let Some(idle) = entry.h1.pop() {
+                if !idle.sender.is_closed() {
                     if entry.h1.is_empty() && !Self::has_h2(entry) {
                         guard.remove(key);
                     }
-                    return Some(PooledManual::H1(sender));
+                    return Some(PooledManual::H1(idle.sender));
                 }
             }
         }
 
         if entry.h1.is_empty() && !Self::has_h2(entry) {
             guard.remove(key);
-        } else {
-            let _ = allow_h2;
         }
         None
     }
@@ -217,15 +237,109 @@ impl ManualPool {
         false
     }
 
+    fn sweep_locked(
+        entries: &mut HashMap<ManualKey, ManualPoolEntry>,
+        now: Instant,
+    ) {
+        entries.retain(|_, entry| {
+            entry.h1.retain(|idle| {
+                !idle.sender.is_closed()
+                    && now.saturating_duration_since(idle.idle_since)
+                        <= MANUAL_POOL_IDLE_TIMEOUT
+            });
+            #[cfg(feature = "http2")]
+            entry.h2.retain(|idle| {
+                !idle.sender.is_closed()
+                    && now.saturating_duration_since(idle.idle_since)
+                        <= MANUAL_POOL_IDLE_TIMEOUT
+            });
+            !entry.h1.is_empty() || Self::has_h2(entry)
+        });
+    }
+
+    fn enforce_key_cap(
+        entries: &mut HashMap<ManualKey, ManualPoolEntry>,
+        keep: &ManualKey,
+    ) {
+        while entries.len() > MANUAL_POOL_MAX_KEYS {
+            let victim = entries
+                .iter()
+                .filter(|(key, _)| *key != keep)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone());
+            match victim {
+                Some(key) => {
+                    entries.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
     fn put_h1(&self, key: ManualKey, sender: hyper::client::conn::http1::SendRequest<HyperBody>) {
+        let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(key).or_default().h1.push(sender);
+        Self::sweep_locked(&mut guard, now);
+        let entry = guard.entry(key.clone()).or_default();
+        entry.last_used = now;
+        entry.h1.push(ManualIdle {
+            sender,
+            idle_since: now,
+        });
+        if entry.h1.len() > MANUAL_POOL_MAX_IDLE_PER_KEY {
+            let overflow = entry.h1.len() - MANUAL_POOL_MAX_IDLE_PER_KEY;
+            entry.h1.drain(0..overflow);
+        }
+        Self::enforce_key_cap(&mut guard, &key);
     }
 
     #[cfg(feature = "http2")]
     fn put_h2(&self, key: ManualKey, sender: hyper::client::conn::http2::SendRequest<HyperBody>) {
+        let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(key).or_default().h2.push(sender);
+        Self::sweep_locked(&mut guard, now);
+        let entry = guard.entry(key.clone()).or_default();
+        entry.last_used = now;
+        entry.h2.push(ManualIdle {
+            sender,
+            idle_since: now,
+        });
+        if entry.h2.len() > MANUAL_POOL_MAX_IDLE_PER_KEY {
+            let overflow = entry.h2.len() - MANUAL_POOL_MAX_IDLE_PER_KEY;
+            entry.h2.drain(0..overflow);
+        }
+        Self::enforce_key_cap(&mut guard, &key);
+    }
+
+    #[cfg(test)]
+    fn pool_len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    fn sender_count(&self) -> usize {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .map(|entry| {
+                #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
+                let mut count = entry.h1.len();
+                #[cfg(feature = "http2")]
+                {
+                    count += entry.h2.len();
+                }
+                count
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn sweep_at(&self, now: Instant) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::sweep_locked(&mut guard, now);
     }
 }
 
@@ -263,6 +377,20 @@ impl TransportBody {
             inner,
             h1_return: Some(h1_return),
         }
+    }
+
+    /// Return the HTTP/1.1 sender to the pool eagerly when the response is
+    /// already known to have no body (for example 204/304, HEAD or
+    /// `Content-Length: 0`), even if the caller drops the response unread.
+    fn finish_h1_now(&mut self) {
+        if let Some(ret) = self.h1_return.take() {
+            ret.finish();
+        }
+    }
+
+    /// Drop the sender without returning it to the pool.
+    fn discard_connection(&mut self) {
+        self.h1_return = None;
     }
 }
 
@@ -479,19 +607,19 @@ impl HyperHandler {
             }
         }
 
-        let (parts, incoming_body) = incoming.into_parts();
+        let (parts, mut incoming_body) = incoming.into_parts();
         ctx.on_headers(parts.status, parts.version);
-        let raw_stream = incoming_body.into_data_stream().map_err(|e| {
-            Error::Body(BodyError::with_source(
-                format!("response body error: {e}"),
-                e,
-            ))
-        });
-        let body = Body::from_stream(raw_stream);
-
-        let total =
-            header_content_length(&parts.headers).or_else(|| http_body::Body::size_hint(&body).exact());
-        let body = wrap_response_body(body, ctx, total_deadline, total, opts.timeout);
+        // Preserve framing and end-of-stream information; an empty response
+        // can return its pooled HTTP/1.1 connection immediately even when the
+        // caller never polls the body.
+        let end_stream = HttpBody::is_end_stream(&incoming_body)
+            || matches!(header_content_length(&parts.headers), Some(0));
+        if end_stream {
+            incoming_body.finish_h1_now();
+        }
+        let total = header_content_length(&parts.headers)
+            .or_else(|| HttpBody::size_hint(&incoming_body).exact());
+        let body = wrap_response_body(incoming_body, ctx, total_deadline, total, opts.timeout);
 
         Ok(Response::from_parts(
             parts.status,
@@ -663,8 +791,16 @@ impl HyperHandler {
             ManualStream::Plain(stream)
         };
         ctx.set_connect_time(start.elapsed());
-        self.send_on_new_stream(req, stream, opts, total_deadline, key, false)
-            .await
+        self.send_on_new_stream(
+            req,
+            stream,
+            opts,
+            total_deadline,
+            connect_deadline,
+            key,
+            false,
+        )
+        .await
     }
 
     #[cfg(feature = "proxy")]
@@ -728,6 +864,7 @@ impl HyperHandler {
                     ManualStream::Plain(PrefixedStream::new(tcp, Vec::new())),
                     opts,
                     total_deadline,
+                    connect_deadline,
                     key,
                     true,
                 )
@@ -755,8 +892,16 @@ impl HyperHandler {
             )
             .await?;
         ctx.set_connect_time(start.elapsed());
-        self.send_on_new_stream(req, stream, opts, total_deadline, key, false)
-            .await
+        self.send_on_new_stream(
+            req,
+            stream,
+            opts,
+            total_deadline,
+            connect_deadline,
+            key,
+            false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,6 +911,7 @@ impl HyperHandler {
         stream: ManualStream,
         opts: &Options,
         total_deadline: Option<Instant>,
+        connect_deadline: Option<Instant>,
         key: ManualKey,
         forward_proxy: bool,
     ) -> Result<HttpResponse<TransportBody>> {
@@ -782,16 +928,35 @@ impl HyperHandler {
             {
                 let handshake = hyper::client::conn::http2::Builder::new(tokio_executor())
                     .handshake(TokioIo::new(stream));
-                let (mut sender, conn) =
-                    with_total_deadline(handshake, total_deadline, opts)
-                        .await?
-                        .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+                let (mut sender, conn) = with_connect_stage_deadline(
+                    handshake,
+                    total_deadline,
+                    opts,
+                    connect_deadline,
+                )
+                .await?
+                .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
                 tokio::spawn(async move {
                     let _ = conn.await;
                 });
+                // HTTP/2 connection establishment completes only once the
+                // server's initial SETTINGS have been processed; bound that
+                // readiness wait by the connect-stage deadline.
+                with_connect_stage_deadline(sender.ready(), total_deadline, opts, connect_deadline)
+                    .await?
+                    .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
                 self.manual_pool.put_h2(key, sender.clone());
-                let result =
-                    with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
+                // On a fresh HTTP/2 connection, waiting for the response also
+                // covers the protocol readiness / SETTINGS exchange, which
+                // belongs to the connect stage. Reused pooled senders below
+                // are bounded by the total timeout instead.
+                let result = with_connect_stage_deadline(
+                    sender.send_request(prepared),
+                    total_deadline,
+                    opts,
+                    connect_deadline,
+                )
+                .await?;
                 let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
                 Ok(response.map(TransportBody::direct))
             }
@@ -801,9 +966,14 @@ impl HyperHandler {
             }
         } else {
             let handshake = hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(stream));
-            let (mut sender, conn) = with_total_deadline(handshake, total_deadline, opts)
-                .await?
-                .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+            let (mut sender, conn) = with_connect_stage_deadline(
+                handshake,
+                total_deadline,
+                opts,
+                connect_deadline,
+            )
+            .await?
+            .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -1192,6 +1362,29 @@ async fn with_total_deadline<F: std::future::Future>(
     }
 }
 
+async fn with_connect_stage_deadline<F: std::future::Future>(
+    fut: F,
+    total_deadline: Option<Instant>,
+    opts: &Options,
+    connect_deadline: Option<Instant>,
+) -> Result<F::Output> {
+    let deadline = stage_deadline(
+        total_deadline,
+        opts.timeout,
+        connect_deadline,
+        opts.connect_timeout,
+    );
+    match deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at), fut).await {
+                Ok(output) => Ok(output),
+                Err(_) => Err(deadline_timeout(deadline)),
+            }
+        }
+        None => Ok(fut.await),
+    }
+}
+
 async fn await_h1_ready(
     sender: &mut hyper::client::conn::http1::SendRequest<HyperBody>,
     total_deadline: Option<Instant>,
@@ -1330,21 +1523,32 @@ async fn connect_tunnel(
     head.push_str("\r\n");
 
     let exchange = async {
-        tcp.write_all(head.as_bytes())
-            .await
-            .map_err(|e| format!("failed to write CONNECT request: {e}"))?;
+        tcp.write_all(head.as_bytes()).await.map_err(|e| {
+            Error::Proxy(ProxyError::with_source(
+                format!("failed to write CONNECT request: {e}"),
+                e,
+            ))
+        })?;
         let (header_text, residual) = read_http_head(&mut tcp, 64 * 1024)
             .await
-            .map_err(|e| format!("failed to read CONNECT response: {e}"))?;
-        let status = parse_status_code(&header_text)
-            .ok_or_else(|| "malformed CONNECT response status line".to_string())?;
+            .map_err(|e| {
+                Error::Proxy(ProxyError::with_source(
+                    format!("failed to read CONNECT response: {e}"),
+                    e,
+                ))
+            })?;
+        let status = parse_status_code(&header_text).ok_or_else(|| {
+            Error::Proxy(ProxyError::new("malformed CONNECT response status line"))
+        })?;
         if !(200..300).contains(&status) {
             let detail = if status == 407 {
                 "proxy authentication required"
             } else {
                 "proxy rejected CONNECT tunnel"
             };
-            return Err(format!("{detail} (HTTP {status})"));
+            return Err(Error::Proxy(ProxyError::new(format!(
+                "{detail} (HTTP {status})"
+            ))));
         }
         Ok(residual)
     };
@@ -1359,10 +1563,10 @@ async fn connect_tunnel(
         Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), exchange)
             .await
         {
-            Ok(res) => res.map_err(|e| Error::Proxy(ProxyError::new(e)))?,
+            Ok(res) => res?,
             Err(_) => return Err(deadline_timeout(d)),
         },
-        None => exchange.await.map_err(|e| Error::Proxy(ProxyError::new(e)))?,
+        None => exchange.await?,
     };
     Ok((PrefixedStream::new(tcp, residual), ()))
 }
@@ -1377,6 +1581,11 @@ async fn read_http_head(
     let mut tmp = [0u8; 2048];
     loop {
         if let Some(pos) = find_header_end(&buf) {
+            if pos + 4 > max {
+                return Err(std::io::Error::other(
+                    "HTTP response header exceeded size limit",
+                ));
+            }
             let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
             let residual = buf[pos + 4..].to_vec();
             return Ok((head, residual));
@@ -1386,7 +1595,9 @@ async fn read_http_head(
                 "HTTP response header exceeded size limit",
             ));
         }
-        let n = stream.read(&mut tmp).await?;
+        let remaining = max - buf.len();
+        let want = remaining.min(tmp.len());
+        let n = stream.read(&mut tmp[..want]).await?;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -1534,15 +1745,20 @@ where
     Error::Tls(TlsError::with_source(format!("{prefix}: {error}"), error))
 }
 
-fn map_manual_exchange_error(err: impl std::fmt::Display, forward_proxy: bool) -> Error {
+fn map_manual_exchange_error<E>(err: E, forward_proxy: bool) -> Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
     if forward_proxy {
-        Error::Proxy(ProxyError::new(format!(
-            "proxy request exchange failed: {err}"
-        )))
+        Error::Proxy(ProxyError::with_source(
+            format!("proxy request exchange failed: {err}"),
+            err,
+        ))
     } else {
-        Error::Body(BodyError::new(format!(
-            "transport request exchange failed: {err}"
-        )))
+        Error::Body(BodyError::with_source(
+            format!("transport request exchange failed: {err}"),
+            err,
+        ))
     }
 }
 
@@ -1664,71 +1880,136 @@ impl TransferContext {
     }
 }
 
-struct StatsFinalizeGuard(Arc<TransferContext>);
+struct ResponseBody {
+    inner: TransportBody,
+    ctx: Arc<TransferContext>,
+    deadline: Option<Instant>,
+    timeout_duration: Option<Duration>,
+    total: Option<u64>,
+    observe: bool,
+    done: bool,
+    deadline_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
 
-impl Drop for StatsFinalizeGuard {
+impl ResponseBody {
+    fn new(
+        inner: TransportBody,
+        ctx: Arc<TransferContext>,
+        deadline: Option<Instant>,
+        total: Option<u64>,
+        timeout_duration: Option<Duration>,
+    ) -> Self {
+        let observe =
+            timeout_duration.is_some() || deadline.is_some() || ctx.progress.is_some() || ctx.on_stats.is_some();
+        Self {
+            inner,
+            ctx,
+            deadline: if observe { deadline } else { None },
+            timeout_duration,
+            total,
+            observe,
+            done: false,
+            deadline_sleep: None,
+        }
+    }
+}
+
+impl HttpBody for ResponseBody {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if this.observe {
+            if let Some(deadline) = this.deadline {
+                if this.deadline_sleep.is_none() {
+                    this.deadline_sleep = Some(Box::pin(tokio::time::sleep_until(
+                        tokio::time::Instant::from_std(deadline),
+                    )));
+                }
+                if let Some(sleep) = this.deadline_sleep.as_mut() {
+                    if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+                        this.done = true;
+                        this.deadline_sleep = None;
+                        this.inner.discard_connection();
+                        let err = Error::Timeout(TimeoutError::new(
+                            TimeoutPhase::Body,
+                            this.timeout_duration,
+                        ));
+                        this.ctx.finalize(Some(err.to_string()));
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            }
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                this.done = true;
+                if this.observe {
+                    this.ctx.finalize(None);
+                }
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Ok(frame))) => {
+                if this.observe {
+                    if let Some(data) = frame.data_ref() {
+                        this.ctx.on_download(data.len() as u64, this.total);
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.done = true;
+                let err = Error::Body(BodyError::with_source(
+                    format!("response body error: {err}"),
+                    err,
+                ));
+                if this.observe {
+                    this.ctx.finalize(Some(err.to_string()));
+                }
+                Poll::Ready(Some(Err(err)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done || HttpBody::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        HttpBody::size_hint(&self.inner)
+    }
+}
+
+impl Drop for ResponseBody {
     fn drop(&mut self) {
-        self.0.finalize(None);
+        if self.observe {
+            self.ctx.finalize(None);
+        }
     }
 }
 
 fn wrap_response_body(
-    body: Body,
+    body: TransportBody,
     ctx: Arc<TransferContext>,
     deadline: Option<Instant>,
     total: Option<u64>,
     timeout_duration: Option<Duration>,
 ) -> Body {
-    let needs_wrap =
-        timeout_duration.is_some() || ctx.progress.is_some() || ctx.on_stats.is_some();
-    if !needs_wrap {
-        return body;
-    }
-    let stream = body.into_stream();
-    let guard = StatsFinalizeGuard(ctx.clone());
-    let wrapped = stream::unfold(
-        Some((stream, ctx, deadline, timeout_duration, guard)),
-        move |state| async move {
-            let (mut stream, ctx, deadline, timeout_duration, guard) = state?;
-            let next = stream.next();
-            let item = match deadline {
-                Some(deadline) => {
-                    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), next)
-                        .await
-                    {
-                        Ok(item) => item,
-                        Err(_) => {
-                            let err = Error::Timeout(TimeoutError::new(
-                                TimeoutPhase::Body,
-                                timeout_duration,
-                            ));
-                            ctx.finalize(Some(err.to_string()));
-                            return Some((Err(err), None));
-                        }
-                    }
-                }
-                None => next.await,
-            };
-            match item {
-                Some(Ok(chunk)) => {
-                    ctx.on_download(chunk.len() as u64, total);
-                    Some((
-                        Ok(chunk),
-                        Some((stream, ctx, deadline, timeout_duration, guard)),
-                    ))
-                }
-                Some(Err(err)) => {
-                    ctx.finalize(Some(err.to_string()));
-                    Some((Err(err), None))
-                }
-                None => {
-                    ctx.finalize(None);
-                    None
-                }
-            }
-        },
-    );
-    Body::from_stream(wrapped)
+    Body::Stream(Box::pin(ResponseBody::new(
+        body,
+        ctx,
+        deadline,
+        total,
+        timeout_duration,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1995,4 +2276,114 @@ fn build_native_legacy_connector(
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.enforce_http(false);
     Ok(hyper_tls::HttpsConnector::from((http, connector.into())))
+}
+
+#[cfg(test)]
+mod round3_unit_tests {
+    use super::*;
+    #[cfg(feature = "proxy")]
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn spawn_accept_holding() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _hold = stream;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    async fn h1_sender(addr: SocketAddr) -> hyper::client::conn::http1::SendRequest<HyperBody> {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (sender, conn) = hyper::client::conn::http1::handshake::<_, HyperBody>(TokioIo::new(
+            stream,
+        ))
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+    }
+
+    fn key(i: usize) -> ManualKey {
+        ManualKey {
+            scheme: "http",
+            host: format!("host-{i}.example"),
+            port: 80,
+            proxy: None,
+            verify_tls: true,
+            http_version: HttpVersionPreference::Auto,
+        }
+    }
+
+    #[tokio::test]
+    async fn r14_manual_pool_enforces_idle_and_capacity_limits() {
+        let (addr, server) = spawn_accept_holding().await;
+        let pool = ManualPool::new();
+
+        for _ in 0..(MANUAL_POOL_MAX_IDLE_PER_KEY + 2) {
+            let sender = h1_sender(addr).await;
+            pool.put_h1(key(0), sender);
+        }
+        assert_eq!(
+            pool.sender_count(),
+            MANUAL_POOL_MAX_IDLE_PER_KEY,
+            "idle senders per key must be capped"
+        );
+        assert_eq!(pool.pool_len(), 1);
+
+        for i in 1..(MANUAL_POOL_MAX_KEYS + 4) {
+            let sender = h1_sender(addr).await;
+            pool.put_h1(key(i), sender);
+        }
+        assert!(
+            pool.pool_len() <= MANUAL_POOL_MAX_KEYS,
+            "idle key cap exceeded: {}",
+            pool.pool_len()
+        );
+        assert!(
+            pool.sender_count()
+                <= MANUAL_POOL_MAX_KEYS * MANUAL_POOL_MAX_IDLE_PER_KEY
+        );
+
+        pool.sweep_at(Instant::now() + MANUAL_POOL_IDLE_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(pool.pool_len(), 0, "idle entries must be swept");
+        assert_eq!(pool.sender_count(), 0);
+        server.abort();
+    }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn r16_read_http_head_rejects_headers_past_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::with_capacity(64 * 1024 + 128);
+            data.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-Big: ");
+            data.resize(64 * 1024 + 64, b'a');
+            data.extend_from_slice(b"\r\n\r\n");
+            let _ = stream.write_all(&data).await;
+            let _ = stream.shutdown().await;
+        });
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let err = read_http_head(&mut stream, 64 * 1024)
+            .await
+            .expect_err("oversized header must be rejected");
+        assert!(
+            err.to_string().contains("exceeded size limit"),
+            "unexpected error: {err}"
+        );
+        writer.abort();
+    }
 }

@@ -59,7 +59,12 @@ mod no_handler_tests {
 mod network_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    #[cfg(any(feature = "rustls-tls", feature = "native-tls", feature = "redirect"))]
+    #[cfg(any(
+        feature = "rustls-tls",
+        feature = "native-tls",
+        feature = "redirect",
+        feature = "http2"
+    ))]
     use std::time::Instant;
 
     use http::StatusCode;
@@ -69,7 +74,11 @@ mod network_tests {
     #[cfg(feature = "redirect")]
     use vidalia::core::error::HttpStatusError;
     #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
-    use vidalia::core::error::{TimeoutPhase, TlsError};
+    use vidalia::core::error::TlsError;
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls", feature = "http2"))]
+    use vidalia::core::error::TimeoutPhase;
+    #[cfg(feature = "http2")]
+    use vidalia::HttpVersionPreference;
     use vidalia::AsyncClient;
     #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
     use vidalia::TlsBackend;
@@ -903,7 +912,10 @@ mod network_tests {
             .expect("404 returned as response");
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let dump = format!("{:?}", resp.extensions());
-        assert!(!dump.contains("FinalRequestInfo"), "extension leaked: {dump}");
+        assert!(
+            !dump.contains("FinalRequestInfo") && !dump.contains("FinalRequestSlot"),
+            "extension leaked: {dump}"
+        );
         server.await.unwrap();
     }
 
@@ -977,6 +989,236 @@ mod network_tests {
             .expect_err("HTTPS requires TLS support");
         assert!(err.is::<vidalia::TlsError>(), "expected TlsError, got {err}");
         assert!(err.to_string().contains("feature"), "err was: {err}");
+    }
+
+    async fn spawn_keepalive_status_origin(
+        response: &'static [u8],
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    loop {
+                        let head = read_head(&mut stream).await;
+                        if head.trim().is_empty() {
+                            break;
+                        }
+                        if stream.write_all(response).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepts, handle)
+    }
+
+    #[tokio::test]
+    async fn r12_manual_path_returns_empty_body_connections_to_pool() {
+        let cases: [(&str, bool, &'static [u8]); 4] = [
+            (
+                "204",
+                false,
+                b"HTTP/1.1 204 No Content\r\n\r\n",
+            ),
+            (
+                "304",
+                false,
+                b"HTTP/1.1 304 Not Modified\r\n\r\n",
+            ),
+            (
+                "cl0",
+                false,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "head",
+                true,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n",
+            ),
+        ];
+        for (path, is_head, response) in cases {
+            for with_stats in [true, false] {
+                let (addr, accepts, server) = spawn_keepalive_status_origin(response).await;
+                let client = if with_stats {
+                    AsyncClient::builder().on_stats(|_| {}).build().unwrap()
+                } else {
+                    AsyncClient::builder()
+                        .connect_timeout(Duration::from_secs(2))
+                        .build()
+                        .unwrap()
+                };
+                let url = format!("http://127.0.0.1:{}/{path}", addr.port());
+                for _ in 0..2 {
+                    let resp = if is_head {
+                        client.head(&url).send().await.expect("HEAD response")
+                    } else {
+                        client.get(&url).send().await.expect("GET response")
+                    };
+                    // Deliberately never read the response body.
+                    drop(resp);
+                }
+                assert_eq!(
+                    accepts.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "manual path must return empty-body connection to pool for {path} with_stats={with_stats}"
+                );
+                server.abort();
+            }
+        }
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn r1b_h2_handshake_is_bounded_by_connect_timeout() {
+        for with_total in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                // Keep the connection open without answering the HTTP/2 preface.
+                let _ = stream;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            let mut builder = AsyncClient::builder()
+                .connect_timeout(Duration::from_millis(150))
+                .http_version(HttpVersionPreference::Http2PriorKnowledge);
+            if with_total {
+                builder = builder.timeout(Duration::from_millis(800));
+            }
+            let client = builder.build().unwrap();
+            let started = Instant::now();
+            let err = client
+                .get(format!("http://127.0.0.1:{}/h2", addr.port()))
+                .send()
+                .await
+                .expect_err("silent server must hit connect timeout");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(100)
+                    && elapsed < Duration::from_millis(500),
+                "with_total={with_total}: elapsed {elapsed:?}, err {err}"
+            );
+            let timeout = err
+                .downcast_ref::<vidalia::TimeoutError>()
+                .expect("expected TimeoutError");
+            assert_eq!(timeout.phase(), TimeoutPhase::Connect);
+            assert_eq!(timeout.duration(), Some(Duration::from_millis(150)));
+            server.abort();
+        }
+    }
+
+    #[cfg(feature = "redirect")]
+    #[tokio::test]
+    async fn r12b_same_origin_location_userinfo_keeps_explicit_authorization() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let rec = records.clone();
+        let location = format!("http://alice:secret@127.0.0.1:{}/final", addr.port());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = rec.clone();
+                let location = location.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let head = read_head(&mut stream).await;
+                        if head.trim().is_empty() {
+                            break;
+                        }
+                        let is_start = head.starts_with("GET /start ");
+                        rec.lock().unwrap().push(head);
+                        let response = if is_start {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                            )
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                        };
+                        if stream.write_all(response.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let client = AsyncClient::builder().build().unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/start", addr.port()))
+            .header("authorization", "Bearer explicit")
+            .unwrap()
+            .send()
+            .await
+            .expect("same-origin redirect followed");
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.abort();
+        let records = records.lock().unwrap();
+        assert!(records.len() >= 2, "expected two requests, got {records:?}");
+        let final_head = records
+            .iter()
+            .find(|head| head.starts_with("GET /final "))
+            .expect("final request recorded")
+            .to_ascii_lowercase();
+        assert!(
+            final_head.contains("authorization: bearer explicit"),
+            "explicit Authorization was overwritten: {final_head}"
+        );
+        assert!(
+            !final_head.contains("authorization: basic"),
+            "Location userinfo replaced explicit Authorization: {final_head}"
+        );
+        assert!(!final_head.contains("alice"), "leaked userinfo: {final_head}");
+        assert!(!final_head.contains('@'), "leaked userinfo: {final_head}");
+    }
+
+    #[cfg(feature = "redirect")]
+    #[tokio::test]
+    async fn r15_custom_redirect_stack_does_not_leak_final_request_slot() {
+        let (target_addr, _target_heads, target_server) = spawn_origin("custom-ok").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let location = format!("http://127.0.0.1:{}/final", target_addr.port());
+        let redirect_server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let client = AsyncClient::builder()
+            .without_default_middleware()
+            .push(vidalia::middleware::Redirect::new())
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/start", addr.port()))
+            .send()
+            .await
+            .expect("custom redirect stack succeeds");
+        let dump = format!("{:?}", resp.extensions());
+        assert!(
+            !dump.contains("FinalRequestSlot") && !dump.contains("FinalRequestInfo"),
+            "internal final-request extension leaked: {dump}"
+        );
+        assert_eq!(resp.text().await.unwrap(), "custom-ok");
+        redirect_server.await.unwrap();
+        target_server.abort();
     }
 }
 
@@ -1323,12 +1565,20 @@ mod blocking_tests {
             Some("root-cause"),
             "first failure lost source: {first}"
         );
+        assert!(first.is::<RootCause>(), "first lost typed source: {first}");
+        assert!(first.downcast_ref::<RootCause>().is_some());
         let second = resp.bytes().expect_err("second read fails");
         assert_eq!(
             second.source().map(|s| s.to_string()).as_deref(),
             Some("root-cause"),
             "cached failure lost source: {second}"
         );
+        assert!(second.is::<RootCause>(), "cached failure lost typed source: {second}");
+        assert!(
+            second.downcast_ref::<RootCause>().is_some(),
+            "cached failure downcast_ref::<RootCause> failed: {second}"
+        );
+        assert!(second.source_as::<RootCause>().is_some());
 
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 8];
@@ -1353,6 +1603,73 @@ mod blocking_tests {
             format!("{err}").contains("root-cause"),
             "body error was: {err}"
         );
+    }
+
+    #[test]
+    fn r16_repeated_cached_failure_preserves_nested_typed_sources() {
+        #[derive(Debug)]
+        struct RootCause;
+        impl std::fmt::Display for RootCause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("typed-root-cause")
+            }
+        }
+        impl std::error::Error for RootCause {}
+
+        #[derive(Debug)]
+        struct Wrapper(TimeoutError);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "wrapper: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        fn nested_client() -> Client {
+            let handler = handler_fn(|req, _opts| async move {
+                let path = req.uri().path().to_string();
+                let body = if path == "/timeout" {
+                    let err = CoreError::Timeout(TimeoutError::with_source(
+                        TimeoutPhase::Body,
+                        Some(Duration::from_millis(9)),
+                        RootCause,
+                    ));
+                    Body::from_stream(stream::once(async move { Err(err) }))
+                } else {
+                    let err = CoreError::Other(Box::new(Wrapper(TimeoutError::new(
+                        TimeoutPhase::Body,
+                        Some(Duration::from_millis(9)),
+                    ))));
+                    Body::from_stream(stream::once(async move { Err(err) }))
+                };
+                Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
+            });
+            blocking_client_with(handler)
+        }
+
+        let client = nested_client();
+        for path in ["/timeout", "/wrapper"] {
+            let resp = client.get(path).send().expect("response");
+            let first = resp.bytes().expect_err("first read fails");
+            let second = resp.bytes().expect_err("second read fails");
+            for (label, err) in [("first", &first), ("cached", &second)] {
+                assert!(err.is_timeout(), "{label} not timeout: {err}");
+                assert!(err.is::<TimeoutError>(), "{label} lost TimeoutError type: {err}");
+                let timeout = err
+                    .downcast_ref::<TimeoutError>()
+                    .unwrap_or_else(|| panic!("{label} TimeoutError downcast failed: {err}"));
+                assert_eq!(timeout.phase(), TimeoutPhase::Body);
+                assert_eq!(err.is::<RootCause>(), path == "/timeout");
+                assert_eq!(
+                    err.downcast_ref::<RootCause>().is_some(),
+                    path == "/timeout"
+                );
+            }
+        }
     }
 }
 

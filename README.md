@@ -170,18 +170,19 @@ fn main() -> Result<(), vidalia::Error> {
 配置 `ProxyConfig` 后：
 
 - `http://` 目标：客户端向代理发送 absolute-form 请求（`GET http://host/path HTTP/1.1`），如代理 URL 带凭据则添加 `Proxy-Authorization: Basic ...`。前向代理返回 407 时统一映射为 `Error::Proxy`。
-- `https://` 目标：先向代理发送 `CONNECT host:port HTTP/1.1`；代理返回 2xx 后在该隧道上完成 TLS 握手，再发送正常 HTTP/1.1 请求（需启用 `rustls-tls` 或 `native-tls`；未启用 TLS 时请求 `https://` 返回 `Error::Tls`）。CONNECT 响应头读取上限 64 KiB，并保留同一 TCP 包中紧跟在响应头后的隧道残留字节。
-- 代理不可达、CONNECT 被拒绝（含 407）等映射为 `Error::Proxy`。
-- 超时语义：`connect_timeout` 只约束建连阶段（TCP 连接、代理 CONNECT 隧道握手、TLS 握手，含经代理场景），等待响应头和读取响应体只受总 `timeout` 约束；手动建连路径每个等待阶段都同时受 `min(connect_timeout 截止时间, timeout 截止时间)` 约束，总 `timeout` 不会失效。
+- `https://` 目标：先向代理发送 `CONNECT host:port HTTP/1.1`；代理返回 2xx 后在该隧道上完成 TLS 握手，再发送正常 HTTP/1.1 请求（需启用 `rustls-tls` 或 `native-tls`；未启用 TLS 时请求 `https://` 返回 `Error::Tls`）。CONNECT 响应头读取上限严格为 64 KiB（超过即返回 `Error::Proxy`，不会多读一个字节），并保留同一 TCP 包中紧跟在响应头后的隧道残留字节。
+- 代理不可达、CONNECT 被拒绝（含 407）、手动代理交换错误（含隧道写入/读取失败）等映射为 `Error::Proxy`，并保留底层错误作为 `source`。
+- 超时语义：`connect_timeout` 只约束建连阶段（TCP 连接、代理 CONNECT 隧道握手、TLS 握手、新 HTTP/2 连接的协议就绪/首个 `send_request` 就绪，含经代理场景），等待响应头和读取响应体只受总 `timeout` 约束；手动建连路径每个等待阶段都同时受 `min(connect_timeout 截止时间, timeout 截止时间)` 约束，总 `timeout` 不会失效。
 - URL 中的 userinfo（初始请求 URL 与重定向 `Location`）会转为 `Authorization: Basic`（若尚未设置 Authorization）并从 URI 与 `Host` 中清除；直连与经代理的 absolute-form 请求行均不泄漏 userinfo。重定向跨源时还会移除旧 `Host`/敏感头。`Host` 仅在默认端口（http:80、https:443）省略端口，`http://host:443` 等非默认端口保留 `:port`。
 - IPv6 字面量目标（`http://[::1]:port/`）与 IPv6 代理地址在直连及手动/池化路径均受支持（连接时去方括号并处理 zone 标识，`Host` 保留方括号）。
 
 ## 连接复用与阻塞门面
 
-- 设置 `proxy`、`connect_timeout` 或 `on_stats` 时不会逐请求强制新建连接：HTTP/1.1 与 HTTP/2 sender 通过内部手动连接池按 `(scheme, host, port, proxy, verify_tls, http_version)` 复用，仅当池中连接已关闭/过期时才重新建连。`on_stats` 与 `progress` 在池化请求/响应体上统计，不破坏 `Content-Length` 等 framing（不会因进度包装退化为 chunked）。
+- 设置 `proxy`、`connect_timeout` 或 `on_stats` 时不会逐请求强制新建连接：HTTP/1.1 与 HTTP/2 sender 通过内部手动连接池按 `(scheme, host, port, proxy, verify_tls, http_version)` 复用，仅当池中连接已关闭/过期时才重新建连。手动池最多保留 16 个 key、每个 key 最多 4 个空闲 sender；空闲超过 60 秒的 sender 在后续 `take`/`put` 时清理，空 key 与超限 key 按最近使用时间淘汰。`on_stats` 与 `progress` 在池化请求/响应体上统计，不破坏 `Content-Length` 等 framing（不会因进度包装退化为 chunked）。
+- 响应体包装保留 `HttpBody::is_end_stream` / `size_hint`：空响应体（204/304/HEAD、`Content-Length: 0` 或直接 `Body::Empty`）即使调用方不读取 body 直接 drop，也会立即归还手动池中的连接。
 - `on_stats` 会在响应体读取完成、出错或响应提前 drop 时收尾一次，并记录真实的连接建立耗时 `connect_time`。
-- 阻塞门面 `Response` 的 `bytes()` 在失败后缓存可重放的错误（保留 `source` 链），重复/并发调用返回同一错误；失败后 `into_body()`/`into_reader()` 重放错误流而不是返回空 body；Response 持有 runtime 的 `Arc`，drop `Client` 后仍可读取。
-- 重定向的 `HttpStatusError` 记录最终请求（含重定向后的）method/uri；`http_errors(false)` 时不会在响应上残留内部 `FinalRequestInfo` 扩展。
+- 阻塞门面 `Response` 的 `bytes()` 在失败后缓存可重放的错误（保留 `source` 链与内层已知错误类型：重复/并发调用仍可用 `is_timeout`/`is_connect`/`is::<E>()`/`downcast_ref::<E>()` 判别），重复/并发调用返回同一错误；失败后 `into_body()`/`into_reader()` 重放错误流而不是返回空 body；Response 持有 runtime 的 `Arc`，drop `Client` 后仍可读取。
+- 重定向的 `HttpStatusError` 记录最终请求（含重定向后的）method/uri；最终请求信息通过请求作用域的 `FinalRequestSlot` 传给 `HttpErrors`，不写入响应 extensions，因此 `http_errors(false)` 或自定义栈（如只挂 `Redirect` 不挂 `HttpErrors`）都不会残留内部扩展；重定向 `Location` 的 userinfo 仅在调用方未显式设置 `Authorization` 时才转为 Basic。
 
 ```rust
 use vidalia::{Client, ProxyConfig};
@@ -229,7 +230,8 @@ cargo check --examples
   - `tests/alloc.rs`（1 条，计数分配器零拷贝门禁）
   - `tests/mvp.rs`（默认 18 条；按已启用 feature 运行 MVP/管线/解压/重试/重定向/Cookie 用例）
   - `tests/pipeline.rs`（11 条；已改为使用测试内本地 handler，不再依赖 `mock` feature）
-  - `tests/review_fixes.rs`（默认 33 条；覆盖默认可运行的 H1/H2/M1–M10、L1–L5 以及第二轮 R1–R10 回归，TLS 相关走默认 rustls 后端；`mock`/`proxy`/`history`/`native-tls`/无 TLS 专属用例按 cfg 跳过）
+  - `tests/review_fixes.rs`（默认 38 条；覆盖默认可运行的 H1/H2/M1–M10、L1–L5、第二轮 R1–R10 以及第三轮 R12/R1b/R12b/R13(非 proxy)/R15/R16 回归，TLS 相关走默认 rustls 后端；`mock`/`proxy`/`history`/`native-tls`/无 TLS 专属用例按 cfg 跳过）
+  - lib 单元测试（1 条：手动连接池空闲/容量限制回归；`proxy` 专属的响应头边界单测在默认构建中按 cfg 跳过）
   - doc tests（1 条）
   - `tests/proxy.rs` 在默认构建中按 `proxy` feature 门控为 0 条。
-- **`cargo test --all-features`** 额外覆盖：`tests/mvp.rs`（20 条，含 history 等）、`tests/pipeline.rs`（12 条，含 history）、`tests/proxy.rs`（13 条：HTTP absolute-form、CONNECT 隧道、407→`Error::Proxy`、userinfo 去泄漏、重定向 Location userinfo、IPv6、`http:443` Host、总超时/connect_timeout 阶段、大代理响应头等）、`tests/review_fixes.rs`（35 条，额外启用 native-tls CA/后端选择/客户端证书、手动池化复用、TLS source 保留等）以及 `tests/alloc.rs`（1 条）与 doc tests（1 条）。
+- **`cargo test --all-features`** 额外覆盖：lib 单元测试（2 条：连接池限制 + 64 KiB 代理响应头严格边界）、`tests/mvp.rs`（20 条，含 history 等）、`tests/pipeline.rs`（12 条，含 history）、`tests/proxy.rs`（15 条：HTTP absolute-form、CONNECT 隧道、407→`Error::Proxy`、userinfo 去泄漏、重定向 Location userinfo、IPv6、`http:443` Host、总超时/connect_timeout 阶段、大代理响应头、前向代理与 CONNECT 隧道错误 `source` 保留等）、`tests/review_fixes.rs`（40 条，额外启用 native-tls CA/后端选择/客户端证书、手动池化复用/空 body 归还、同源重定向 userinfo 不覆盖显式 Authorization、自定义栈无扩展残留、缓存错误保留嵌套类型、TLS source 保留等）以及 `tests/alloc.rs`（1 条）与 doc tests（1 条）。
