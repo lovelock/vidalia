@@ -33,6 +33,10 @@ impl HttpErrors {
 
 #[async_trait]
 impl Middleware for HttpErrors {
+    fn is_noop(&self, opts: &Options) -> bool {
+        !opts.http_errors
+    }
+
     async fn handle(&self, mut req: Request, opts: Options, next: Next) -> Result<Response> {
         if !opts.http_errors {
             return next.run(req, opts).await;

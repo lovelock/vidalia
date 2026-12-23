@@ -11,9 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use vidalia::core::error::{Error, ProxyError};
 #[cfg(feature = "rustls-tls")]
 use vidalia::core::error::TimeoutPhase;
+use vidalia::core::error::{Error, ProxyError};
 use vidalia::{AsyncClient, ProxyConfig};
 
 /// Read an HTTP request head (up to the blank line) from `stream`.
@@ -37,9 +37,7 @@ async fn read_head(stream: &mut TcpStream) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-async fn spawn_origin(
-    body: &'static str,
-) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+async fn spawn_origin(body: &'static str) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -138,7 +136,9 @@ enum ConnectMode {
 
 /// A minimal HTTP CONNECT proxy.
 #[cfg(feature = "rustls-tls")]
-async fn spawn_connect_proxy(mode: ConnectMode) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+async fn spawn_connect_proxy(
+    mode: ConnectMode,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -169,26 +169,23 @@ async fn spawn_connect_proxy(mode: ConnectMode) -> (SocketAddr, Arc<Mutex<Vec<St
                             .await;
                         let _ = client.shutdown().await;
                     }
-                    ConnectMode::Tunnel => {
-                        match TcpStream::connect(dest).await {
-                            Ok(mut upstream) => {
-                                if client
-                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                                    .await
-                                    .is_ok()
-                                {
-                                    let _ =
-                                        tokio::io::copy_bidirectional(&mut client, &mut upstream)
-                                            .await;
-                                }
-                            }
-                            Err(_) => {
-                                let _ = client
-                                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                    .await;
+                    ConnectMode::Tunnel => match TcpStream::connect(dest).await {
+                        Ok(mut upstream) => {
+                            if client
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await
+                                .is_ok()
+                            {
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                             }
                         }
-                    }
+                        Err(_) => {
+                            let _ = client
+                                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                        }
+                    },
                 }
             });
         }
@@ -203,11 +200,10 @@ fn spawn_tls_origin(body: &'static str) -> (SocketAddr, std::thread::JoinHandle<
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let cert =
-        rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(&include_bytes!("fixtures/key.der")[..]),
-    );
+    let cert = rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        &include_bytes!("fixtures/key.der")[..],
+    ));
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -305,7 +301,10 @@ async fn unreachable_proxy_is_proxy_error() {
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Proxy(_)), "expected Proxy error, got {err:?}");
+    assert!(
+        matches!(err, Error::Proxy(_)),
+        "expected Proxy error, got {err:?}"
+    );
     assert!(err.is::<ProxyError>());
 }
 
@@ -313,8 +312,7 @@ async fn unreachable_proxy_is_proxy_error() {
 #[tokio::test]
 async fn https_via_connect_proxy_establishes_tunnel_and_tls() {
     let (tls_addr, tls_handle) = spawn_tls_origin("hello over tls");
-    let (proxy_addr, proxy_records, proxy_handle) =
-        spawn_connect_proxy(ConnectMode::Tunnel).await;
+    let (proxy_addr, proxy_records, proxy_handle) = spawn_connect_proxy(ConnectMode::Tunnel).await;
     let proxy_url = format!("http://user:pass@127.0.0.1:{}", proxy_addr.port());
     let client = AsyncClient::builder()
         .proxy(ProxyConfig::new(&proxy_url).unwrap())
@@ -360,9 +358,8 @@ async fn connect_tunnel_supports_large_proxy_response_headers() {
         );
         let mut upstream = TcpStream::connect(tls_addr).await.unwrap();
         let padding = "a".repeat(9 * 1024);
-        let response = format!(
-            "HTTP/1.1 200 Connection Established\r\nX-Padding: {padding}\r\n\r\n"
-        );
+        let response =
+            format!("HTTP/1.1 200 Connection Established\r\nX-Padding: {padding}\r\n\r\n");
         if client.write_all(response.as_bytes()).await.is_err() {
             return;
         }
@@ -388,8 +385,7 @@ async fn connect_rejection_maps_to_proxy_error_with_auth_header() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let (proxy_addr, proxy_records, proxy_handle) =
-        spawn_connect_proxy(ConnectMode::Reject).await;
+    let (proxy_addr, proxy_records, proxy_handle) = spawn_connect_proxy(ConnectMode::Reject).await;
     let proxy_url = format!("http://user:pass@127.0.0.1:{}", proxy_addr.port());
     let client = AsyncClient::builder()
         .proxy(ProxyConfig::new(&proxy_url).unwrap())
@@ -469,7 +465,10 @@ async fn m4_userinfo_is_converted_and_not_leaked_via_forward_proxy() {
         .proxy(ProxyConfig::new(&proxy_url).unwrap())
         .build()
         .unwrap();
-    let url = format!("http://alice:s%40cret@127.0.0.1:{}/private", origin_addr.port());
+    let url = format!(
+        "http://alice:s%40cret@127.0.0.1:{}/private",
+        origin_addr.port()
+    );
     let response = client.get(&url).send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), "private ok");
 
@@ -482,8 +481,14 @@ async fn m4_userinfo_is_converted_and_not_leaked_via_forward_proxy() {
         "proxy head: {proxy_head}"
     );
     let proxy_lower = proxy_head.to_ascii_lowercase();
-    assert!(!proxy_lower.contains("alice"), "userinfo leaked to proxy: {proxy_head}");
-    assert!(!proxy_lower.contains("s%40cret"), "userinfo leaked to proxy: {proxy_head}");
+    assert!(
+        !proxy_lower.contains("alice"),
+        "userinfo leaked to proxy: {proxy_head}"
+    );
+    assert!(
+        !proxy_lower.contains("s%40cret"),
+        "userinfo leaked to proxy: {proxy_head}"
+    );
     assert!(
         proxy_lower.contains("proxy-authorization: basic "),
         "missing proxy auth: {proxy_head}"
@@ -503,7 +508,10 @@ async fn m4_userinfo_is_converted_and_not_leaked_via_forward_proxy() {
         .lines()
         .find(|line| line.to_ascii_lowercase().starts_with("host:"))
         .unwrap();
-    assert!(!host_line.contains("alice") && !host_line.contains('@'), "{host_line}");
+    assert!(
+        !host_line.contains("alice") && !host_line.contains('@'),
+        "{host_line}"
+    );
     origin_handle.abort();
     proxy_handle.abort();
 }
@@ -531,7 +539,10 @@ async fn l7_forward_proxy_407_maps_to_proxy_error() {
         .send()
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Proxy(_)), "expected Proxy error, got {err:?}");
+    assert!(
+        matches!(err, Error::Proxy(_)),
+        "expected Proxy error, got {err:?}"
+    );
     assert!(err.is::<ProxyError>());
     proxy_handle.abort();
 }
@@ -545,9 +556,7 @@ async fn h1_connect_timeout_does_not_bound_proxy_response_head() {
             let _ = read_head(&mut stream).await;
             tokio::time::sleep(Duration::from_millis(250)).await;
             let _ = stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
         }
     });
@@ -597,8 +606,7 @@ async fn spawn_capture_proxy_at(
 }
 
 #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
-async fn spawn_hanging_connect_proxy(
-) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+async fn spawn_hanging_connect_proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -730,12 +738,20 @@ async fn r2_redirect_location_userinfo_is_stripped_through_proxy() {
         target_head.contains(&format!("host: 127.0.0.1:{}", target_addr.port())),
         "target head was: {target_head}"
     );
-    assert!(!target_head.contains("alice"), "target head leaked: {target_head}");
+    assert!(
+        !target_head.contains("alice"),
+        "target head leaked: {target_head}"
+    );
 
     let records = proxy_records.lock().unwrap().clone();
-    assert!(records.len() >= 2, "expected two proxied requests: {records:?}");
     assert!(
-        records.iter().all(|head| !head.contains("alice") && !head.contains('@')),
+        records.len() >= 2,
+        "expected two proxied requests: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|head| !head.contains("alice") && !head.contains('@')),
         "proxy saw userinfo in request: {records:?}"
     );
     let target_line = records
@@ -772,10 +788,7 @@ async fn r3_manual_path_connects_to_ipv6_proxy_and_ipv6_target() {
         head.starts_with("get http://[::1]:43210/v6?x=1 http/1.1"),
         "proxy head was: {head}"
     );
-    assert!(
-        head.contains("host: [::1]:43210"),
-        "proxy head was: {head}"
-    );
+    assert!(head.contains("host: [::1]:43210"), "proxy head was: {head}");
     handle.abort();
 }
 

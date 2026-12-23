@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::{
-    HeaderMap, HeaderValue, Method, Request as HttpRequest, Response as HttpResponse, StatusCode, Uri,
-    Version,
+    HeaderMap, HeaderValue, Method, Request as HttpRequest, Response as HttpResponse, StatusCode,
+    Uri, Version,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::rt::TokioIo;
@@ -78,9 +78,7 @@ impl HttpBody for HyperBody {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(err))) => {
-                Poll::Ready(Some(Err(UploadError(err.to_string()))))
-            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(UploadError(err.to_string())))),
             Poll::Ready(None) => Poll::Ready(None),
         }
     }
@@ -126,7 +124,6 @@ struct PoolKey {
     verify_tls: bool,
     http_version: HttpVersionPreference,
 }
-
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ManualKey {
@@ -241,30 +238,22 @@ impl ManualPool {
         false
     }
 
-    fn sweep_locked(
-        entries: &mut HashMap<ManualKey, ManualPoolEntry>,
-        now: Instant,
-    ) {
+    fn sweep_locked(entries: &mut HashMap<ManualKey, ManualPoolEntry>, now: Instant) {
         entries.retain(|_, entry| {
             entry.h1.retain(|idle| {
                 !idle.sender.is_closed()
-                    && now.saturating_duration_since(idle.idle_since)
-                        <= MANUAL_POOL_IDLE_TIMEOUT
+                    && now.saturating_duration_since(idle.idle_since) <= MANUAL_POOL_IDLE_TIMEOUT
             });
             #[cfg(feature = "http2")]
             entry.h2.retain(|idle| {
                 !idle.sender.is_closed()
-                    && now.saturating_duration_since(idle.idle_since)
-                        <= MANUAL_POOL_IDLE_TIMEOUT
+                    && now.saturating_duration_since(idle.idle_since) <= MANUAL_POOL_IDLE_TIMEOUT
             });
             !entry.h1.is_empty() || Self::has_h2(entry)
         });
     }
 
-    fn enforce_key_cap(
-        entries: &mut HashMap<ManualKey, ManualPoolEntry>,
-        keep: &ManualKey,
-    ) {
+    fn enforce_key_cap(entries: &mut HashMap<ManualKey, ManualPoolEntry>, keep: &ManualKey) {
         while entries.len() > MANUAL_POOL_MAX_KEYS {
             let victim = entries
                 .iter()
@@ -317,10 +306,7 @@ impl ManualPool {
 
     #[cfg(test)]
     fn pool_len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     #[cfg(test)]
@@ -620,7 +606,10 @@ impl HyperHandler {
             Version::HTTP_11
         };
 
-        let mut http_req = HttpRequest::new(HyperBody { inner: body, progress });
+        let mut http_req = HttpRequest::new(HyperBody {
+            inner: body,
+            progress,
+        });
         *http_req.method_mut() = method;
         *http_req.uri_mut() = uri.clone();
         *http_req.headers_mut() = headers;
@@ -713,8 +702,7 @@ impl HyperHandler {
         let fut = client.request(http_req);
         let incoming = match total_deadline {
             Some(deadline) => {
-                match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await
-                {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await {
                     Ok(res) => res.map_err(|err| map_legacy_error(err, opts))?,
                     Err(_) => {
                         return Err(Error::Timeout(TimeoutError::new(
@@ -745,26 +733,26 @@ impl HyperHandler {
                 }
                 let prepared = prepare_request(req, forward_proxy, false);
                 let result =
-                    with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
+                    with_total_deadline(sender.send_request(prepared), total_deadline, opts)
+                        .await?;
                 let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
                 let h1_return = H1Return {
                     sender: Some(sender),
                     pool: self.manual_pool.clone(),
                     key: key.clone(),
                 };
-                Ok(PooledOutcome::Response(
-                    response.map(move |inner| TransportBody::with_h1(inner, h1_return)),
-                ))
+                Ok(PooledOutcome::Response(response.map(move |inner| {
+                    TransportBody::with_h1(inner, h1_return)
+                })))
             }
             #[cfg(feature = "http2")]
             PooledManual::H2(mut sender) => {
                 let prepared = prepare_request(req, forward_proxy, true);
                 let result =
-                    with_total_deadline(sender.send_request(prepared), total_deadline, opts).await?;
+                    with_total_deadline(sender.send_request(prepared), total_deadline, opts)
+                        .await?;
                 let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
-                Ok(PooledOutcome::Response(
-                    response.map(TransportBody::direct),
-                ))
+                Ok(PooledOutcome::Response(response.map(TransportBody::direct)))
             }
         }
     }
@@ -824,10 +812,13 @@ impl HyperHandler {
         };
 
         let mut req_slot = Some(req);
-        if let Some(pooled) = self
-            .manual_pool
-            .take(&key, opts, req_slot.as_ref().is_some_and(|r| r.version() == Version::HTTP_2))
-        {
+        if let Some(pooled) = self.manual_pool.take(
+            &key,
+            opts,
+            req_slot
+                .as_ref()
+                .is_some_and(|r| r.version() == Version::HTTP_2),
+        ) {
             let taken = req_slot.take().expect("request present");
             match self
                 .send_pooled(&key, pooled, taken, opts, total_deadline, false)
@@ -839,19 +830,11 @@ impl HyperHandler {
         }
         let req = req_slot.take().expect("request present");
 
-        let tcp =
-            tcp_connect_direct(&host, port, opts, total_deadline, connect_deadline).await?;
+        let tcp = tcp_connect_direct(&host, port, opts, total_deadline, connect_deadline).await?;
         let stream = PrefixedStream::new(tcp, Vec::new());
         let stream = if is_https {
-            self.tls_handshake(
-                stream,
-                &host,
-                opts,
-                total_deadline,
-                connect_deadline,
-                false,
-            )
-            .await?
+            self.tls_handshake(stream, &host, opts, total_deadline, connect_deadline, false)
+                .await?
         } else {
             ManualStream::Plain(stream)
         };
@@ -888,7 +871,10 @@ impl HyperHandler {
             .unwrap_or(if is_https { 443 } else { 80 });
         if !is_https {
             if let Some(auth) = proxy.proxy_authorization() {
-                if !req.headers().contains_key(http::header::PROXY_AUTHORIZATION) {
+                if !req
+                    .headers()
+                    .contains_key(http::header::PROXY_AUTHORIZATION)
+                {
                     req.headers_mut()
                         .insert(http::header::PROXY_AUTHORIZATION, auth);
                 }
@@ -904,10 +890,13 @@ impl HyperHandler {
         };
 
         let mut req_slot = Some(req);
-        if let Some(pooled) = self
-            .manual_pool
-            .take(&key, opts, req_slot.as_ref().is_some_and(|r| r.version() == Version::HTTP_2))
-        {
+        if let Some(pooled) = self.manual_pool.take(
+            &key,
+            opts,
+            req_slot
+                .as_ref()
+                .is_some_and(|r| r.version() == Version::HTTP_2),
+        ) {
             let taken = req_slot.take().expect("request present");
             match self
                 .send_pooled(&key, pooled, taken, opts, total_deadline, !is_https)
@@ -1040,12 +1029,9 @@ impl HyperHandler {
                 )
                 .await?;
                 readiness?;
-                let result = with_total_deadline(
-                    sender.send_request(prepared),
-                    total_deadline,
-                    opts,
-                )
-                .await?;
+                let result =
+                    with_total_deadline(sender.send_request(prepared), total_deadline, opts)
+                        .await?;
                 let response = result.map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
                 self.manual_pool.put_h2(key, sender.clone());
                 conn_guard.disarm();
@@ -1056,15 +1042,12 @@ impl HyperHandler {
                 unreachable!()
             }
         } else {
-            let handshake = hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(stream));
-            let (mut sender, conn) = with_connect_stage_deadline(
-                handshake,
-                total_deadline,
-                opts,
-                connect_deadline,
-            )
-            .await?
-            .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
+            let handshake =
+                hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(stream));
+            let (mut sender, conn) =
+                with_connect_stage_deadline(handshake, total_deadline, opts, connect_deadline)
+                    .await?
+                    .map_err(|e| map_manual_exchange_error(e, forward_proxy))?;
             let conn_task = tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -1104,26 +1087,24 @@ impl HyperHandler {
             TlsBackend::Rustls => {
                 let alpn = alpn_protocols(opts);
                 let config = Arc::new(build_rustls_config(&self.tls, opts.verify_tls, alpn)?);
-                let server_name = rustls::pki_types::ServerName::try_from(
-                    strip_brackets(host).to_string(),
-                )
-                .map_err(|e| {
-                    Error::Tls(TlsError::with_source(
-                        format!("invalid TLS server name {host:?}: {e}"),
-                        e,
-                    ))
-                })?;
+                let server_name =
+                    rustls::pki_types::ServerName::try_from(strip_brackets(host).to_string())
+                        .map_err(|e| {
+                            Error::Tls(TlsError::with_source(
+                                format!("invalid TLS server name {host:?}: {e}"),
+                                e,
+                            ))
+                        })?;
                 let fut = tokio_rustls::TlsConnector::from(config).connect(server_name, stream);
                 let tls = match deadline {
-                    Some(d) => match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(d.at),
-                        fut,
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => return Err(deadline_timeout(d)),
-                    },
+                    Some(d) => {
+                        match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut)
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => return Err(deadline_timeout(d)),
+                        }
+                    }
                     None => fut.await,
                 }
                 .map_err(|e| tls_classify(e, for_proxy))?;
@@ -1136,15 +1117,14 @@ impl HyperHandler {
                 let connector = tokio_native_tls::TlsConnector::from(connector);
                 let fut = connector.connect(strip_brackets(host), stream);
                 let tls = match deadline {
-                    Some(d) => match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(d.at),
-                        fut,
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => return Err(deadline_timeout(d)),
-                    },
+                    Some(d) => {
+                        match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut)
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => return Err(deadline_timeout(d)),
+                        }
+                    }
                     None => fut.await,
                 }
                 .map_err(|e| tls_classify(e, for_proxy))?;
@@ -1412,13 +1392,9 @@ const MAX_SETTINGS_FRAME_LEN: usize = 16_384;
 enum PrefaceOutcome {
     Ready,
     Closed,
-    Io {
-        source: SharedSource,
-    },
+    Io { source: SharedSource },
     Invalid(String),
-    ConnectionFailed {
-        source: SharedSource,
-    },
+    ConnectionFailed { source: SharedSource },
 }
 
 #[cfg(feature = "http2")]
@@ -1508,11 +1484,11 @@ impl PrefaceShared {
                     } else if flags & SETTINGS_ACK_FLAG != 0 {
                         Some("received SETTINGS ACK before initial SETTINGS".to_string())
                     } else if stream_id != 0 {
-                        Some(format!(
-                            "SETTINGS frame must use stream 0, got {stream_id}"
-                        ))
+                        Some(format!("SETTINGS frame must use stream 0, got {stream_id}"))
                     } else if !len.is_multiple_of(6) {
-                        Some(format!("SETTINGS frame length {len} is not a multiple of 6"))
+                        Some(format!(
+                            "SETTINGS frame length {len} is not a multiple of 6"
+                        ))
                     } else if len > MAX_SETTINGS_FRAME_LEN {
                         Some(format!(
                             "SETTINGS frame length {len} exceeds maximum {MAX_SETTINGS_FRAME_LEN}"
@@ -1635,8 +1611,9 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FirstReadNotify<S
             Poll::Ready(Err(e)) => {
                 let kind = e.kind();
                 let source = SharedSource::new(Box::new(e));
-                this.preface
-                    .mark_if_pending(PrefaceOutcome::Io { source: source.clone() });
+                this.preface.mark_if_pending(PrefaceOutcome::Io {
+                    source: source.clone(),
+                });
                 Poll::Ready(Err(std::io::Error::new(kind, source)))
             }
             Poll::Pending => Poll::Pending,
@@ -1840,8 +1817,7 @@ async fn tcp_connect_direct(
     );
     let fut = connect_tcp(host, port);
     let joined = match deadline {
-        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut).await
-        {
+        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut).await {
             Ok(res) => res,
             Err(_) => return Err(deadline_timeout(d)),
         },
@@ -1870,8 +1846,7 @@ async fn tcp_connect_proxy(
     );
     let fut = connect_tcp(proxy.host(), proxy.port());
     let joined = match deadline {
-        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut).await
-        {
+        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), fut).await {
             Ok(res) => res,
             Err(_) => return Err(deadline_timeout(d)),
         },
@@ -1918,14 +1893,12 @@ async fn connect_tunnel(
                 e,
             ))
         })?;
-        let (header_text, residual) = read_http_head(&mut tcp, 64 * 1024)
-            .await
-            .map_err(|e| {
-                Error::Proxy(ProxyError::with_source(
-                    format!("failed to read CONNECT response: {e}"),
-                    e,
-                ))
-            })?;
+        let (header_text, residual) = read_http_head(&mut tcp, 64 * 1024).await.map_err(|e| {
+            Error::Proxy(ProxyError::with_source(
+                format!("failed to read CONNECT response: {e}"),
+                e,
+            ))
+        })?;
         let status = parse_status_code(&header_text).ok_or_else(|| {
             Error::Proxy(ProxyError::new("malformed CONNECT response status line"))
         })?;
@@ -1949,12 +1922,12 @@ async fn connect_tunnel(
         opts.connect_timeout,
     );
     let residual = match deadline {
-        Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), exchange)
-            .await
-        {
-            Ok(res) => res?,
-            Err(_) => return Err(deadline_timeout(d)),
-        },
+        Some(d) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(d.at), exchange).await {
+                Ok(res) => res?,
+                Err(_) => return Err(deadline_timeout(d)),
+            }
+        }
         None => exchange.await?,
     };
     Ok((PrefixedStream::new(tcp, residual), ()))
@@ -2288,8 +2261,10 @@ impl ResponseBody {
         total: Option<u64>,
         timeout_duration: Option<Duration>,
     ) -> Self {
-        let observe =
-            timeout_duration.is_some() || deadline.is_some() || ctx.progress.is_some() || ctx.on_stats.is_some();
+        let observe = timeout_duration.is_some()
+            || deadline.is_some()
+            || ctx.progress.is_some()
+            || ctx.on_stats.is_some();
         Self {
             inner,
             ctx,
@@ -2478,9 +2453,7 @@ fn build_rustls_config(
             for der in &tls.ca_certs_der {
                 roots
                     .add(rustls::pki_types::CertificateDer::from(der.clone()))
-                    .map_err(|e| {
-                        Error::Tls(TlsError::with_source("invalid CA certificate", e))
-                    })?;
+                    .map_err(|e| Error::Tls(TlsError::with_source("invalid CA certificate", e)))?;
             }
             builder.with_root_certificates(roots)
         }
@@ -2497,9 +2470,9 @@ fn build_rustls_config(
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_pkcs8_der.clone()),
         );
-        builder.with_client_auth_cert(certs, key).map_err(|e| {
-            Error::Tls(TlsError::with_source("invalid client certificate/key", e))
-        })?
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| Error::Tls(TlsError::with_source("invalid client certificate/key", e)))?
     } else {
         builder.with_no_client_auth()
     };
@@ -2517,7 +2490,9 @@ fn build_rustls_connector(
 ) -> Result<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>> {
     // The hyper-rustls builder applies ALPN itself based on enable_http1/2.
     let config = build_rustls_config(tls, verify, Vec::new())?;
-    let builder = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config).https_or_http();
+    let builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(config)
+        .https_or_http();
     #[cfg(feature = "http2")]
     {
         if h2_only {
@@ -2693,11 +2668,10 @@ mod round3_unit_tests {
 
     async fn h1_sender(addr: SocketAddr) -> hyper::client::conn::http1::SendRequest<HyperBody> {
         let stream = TcpStream::connect(addr).await.unwrap();
-        let (sender, conn) = hyper::client::conn::http1::handshake::<_, HyperBody>(TokioIo::new(
-            stream,
-        ))
-        .await
-        .unwrap();
+        let (sender, conn) =
+            hyper::client::conn::http1::handshake::<_, HyperBody>(TokioIo::new(stream))
+                .await
+                .unwrap();
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -2740,10 +2714,7 @@ mod round3_unit_tests {
             "idle key cap exceeded: {}",
             pool.pool_len()
         );
-        assert!(
-            pool.sender_count()
-                <= MANUAL_POOL_MAX_KEYS * MANUAL_POOL_MAX_IDLE_PER_KEY
-        );
+        assert!(pool.sender_count() <= MANUAL_POOL_MAX_KEYS * MANUAL_POOL_MAX_IDLE_PER_KEY);
 
         pool.sweep_at(Instant::now() + MANUAL_POOL_IDLE_TIMEOUT + Duration::from_secs(1));
         assert_eq!(pool.pool_len(), 0, "idle entries must be swept");
@@ -2789,7 +2760,10 @@ mod round3_unit_tests {
         std::future::poll_fn(|cx| Pin::new(&mut notify).poll_read(cx, &mut zero_buf))
             .await
             .expect("zero-capacity read succeeds");
-        assert!(!preface.is_finished(), "zero-capacity read must not finish preface");
+        assert!(
+            !preface.is_finished(),
+            "zero-capacity read must not finish preface"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(20), preface.wait())
                 .await
@@ -2802,8 +2776,14 @@ mod round3_unit_tests {
             .await
             .expect("EOF read succeeds");
         assert!(preface.is_finished(), "real EOF must finish preface");
-        let err = preface.wait().await.expect_err("EOF must wake waiter as Closed");
-        assert!(err.to_string().contains("connection closed"), "unexpected error: {err}");
+        let err = preface
+            .wait()
+            .await
+            .expect_err("EOF must wake waiter as Closed");
+        assert!(
+            err.to_string().contains("connection closed"),
+            "unexpected error: {err}"
+        );
 
         // Once a valid initial SETTINGS frame marks readiness, later reads go
         // straight to the inner stream without invoking observe()/locking.
@@ -2925,22 +2905,18 @@ mod round3_unit_tests {
         // An actual hyper connection-task failure must likewise retain the
         // concrete hyper::Error as source.
         let (client, mut server) = tokio::io::duplex(256);
-        let (sender, conn): (
-            hyper::client::conn::http2::SendRequest<HyperBody>,
-            _,
-        ) = hyper::client::conn::http2::Builder::new(tokio_executor())
-            .handshake(TokioIo::new(client))
-            .await
-            .expect("HTTP/2 handshake completes before server preface");
+        let (sender, conn): (hyper::client::conn::http2::SendRequest<HyperBody>, _) =
+            hyper::client::conn::http2::Builder::new(tokio_executor())
+                .handshake(TokioIo::new(client))
+                .await
+                .expect("HTTP/2 handshake completes before server preface");
         let server_task = tokio::spawn(async move {
             let mut discard = [0u8; 256];
             let _ = server.read(&mut discard).await;
             // Valid empty SETTINGS followed by an illegal DATA frame on
             // stream 0; hyper must fail the connection.
             let _ = server.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
-            let _ = server
-                .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, b'x'])
-                .await;
+            let _ = server.write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, b'x']).await;
             let _ = server.shutdown().await;
         });
         let hyper_err = tokio::time::timeout(Duration::from_secs(2), conn)

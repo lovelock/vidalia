@@ -73,6 +73,10 @@ impl Retry {
 
 #[async_trait]
 impl Middleware for Retry {
+    fn is_noop(&self, opts: &Options) -> bool {
+        opts.retry.is_none()
+    }
+
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response> {
         let Some(policy): Option<RetryPolicy> = opts.retry.clone() else {
             return next.run(req, opts).await;

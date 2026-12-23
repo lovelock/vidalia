@@ -59,7 +59,9 @@ pub(crate) fn unwrap_shared_source<'a>(
 
 impl fmt::Debug for SharedSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("SharedSource").field(&self.0.to_string()).finish()
+        f.debug_tuple("SharedSource")
+            .field(&self.0.to_string())
+            .finish()
     }
 }
 
@@ -256,8 +258,8 @@ impl fmt::Display for TimeoutError {
 impl StdError for TimeoutError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         self.source
-                    .as_deref()
-                    .map(|e| unwrap_shared_source(e as &(dyn StdError + 'static)))
+            .as_deref()
+            .map(|e| unwrap_shared_source(e as &(dyn StdError + 'static)))
     }
 }
 
@@ -344,8 +346,8 @@ impl fmt::Display for TooManyRedirects {
 impl StdError for TooManyRedirects {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         self.source
-                    .as_deref()
-                    .map(|e| unwrap_shared_source(e as &(dyn StdError + 'static)))
+            .as_deref()
+            .map(|e| unwrap_shared_source(e as &(dyn StdError + 'static)))
     }
 }
 

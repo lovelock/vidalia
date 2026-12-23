@@ -72,9 +72,8 @@ impl ProxyConfig {
 
     /// Parse an HTTP proxy URL. Alias for [`ProxyConfig::new`].
     pub fn parse(proxy_url: impl AsRef<str>) -> std::result::Result<Self, BuilderError> {
-        let url = Url::parse(proxy_url.as_ref()).map_err(|e| {
-            BuilderError::with_source(format!("invalid proxy URL: {e}"), e)
-        })?;
+        let url = Url::parse(proxy_url.as_ref())
+            .map_err(|e| BuilderError::with_source(format!("invalid proxy URL: {e}"), e))?;
         Self::from_url(url)
     }
 
@@ -428,7 +427,9 @@ impl Sink {
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk?;
                     written += chunk.len() as u64;
-                    buf.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk);
+                    buf.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk);
                 }
             }
             SinkInner::Writer(writer) => {
@@ -508,12 +509,16 @@ impl IntoStatusCode for u16 {
 }
 impl IntoStatusCode for i32 {
     fn into_status_code(self) -> Option<StatusCode> {
-        u16::try_from(self).ok().and_then(|v| StatusCode::from_u16(v).ok())
+        u16::try_from(self)
+            .ok()
+            .and_then(|v| StatusCode::from_u16(v).ok())
     }
 }
 impl IntoStatusCode for u32 {
     fn into_status_code(self) -> Option<StatusCode> {
-        u16::try_from(self).ok().and_then(|v| StatusCode::from_u16(v).ok())
+        u16::try_from(self)
+            .ok()
+            .and_then(|v| StatusCode::from_u16(v).ok())
     }
 }
 
@@ -663,10 +668,7 @@ impl RetryPolicy {
         let factor = 1u32
             .checked_shl((retry_index - 1).min(31) as u32)
             .unwrap_or(u32::MAX);
-        let delay = self
-            .base_delay
-            .checked_mul(factor)
-            .unwrap_or(Duration::MAX);
+        let delay = self.base_delay.checked_mul(factor).unwrap_or(Duration::MAX);
         self.apply_cap(self.apply_jitter(delay))
     }
 
@@ -723,12 +725,7 @@ impl RetryPolicy {
 pub fn is_idempotent_method(method: &Method) -> bool {
     matches!(
         *method,
-        Method::GET
-            | Method::HEAD
-            | Method::PUT
-            | Method::DELETE
-            | Method::OPTIONS
-            | Method::TRACE
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
     )
 }
 
@@ -972,7 +969,7 @@ impl fmt::Debug for Options {
 
 /// Internal helper for creating accept-encoding values.
 #[allow(clippy::vec_init_then_push, unused_mut)]
-pub(crate) fn accept_encoding_header() -> Option<HeaderValue> {
+fn build_accept_encoding_header() -> Option<HeaderValue> {
     let mut encodings: Vec<&'static str> = Vec::new();
     #[cfg(feature = "gzip")]
     encodings.push("gzip");
@@ -986,6 +983,17 @@ pub(crate) fn accept_encoding_header() -> Option<HeaderValue> {
         return None;
     }
     HeaderValue::from_str(&encodings.join(", ")).ok()
+}
+
+/// Internal helper for creating accept-encoding values.
+///
+/// The header value only depends on compile-time features, so build it once
+/// and hand out cheap clones on every request.
+pub(crate) fn accept_encoding_header() -> Option<HeaderValue> {
+    static ACCEPT_ENCODING: std::sync::OnceLock<Option<HeaderValue>> = std::sync::OnceLock::new();
+    ACCEPT_ENCODING
+        .get_or_init(build_accept_encoding_header)
+        .clone()
 }
 
 /// Internal helper: insert accept-encoding into a request before middleware.

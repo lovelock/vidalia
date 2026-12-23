@@ -81,8 +81,10 @@ impl MockHandler {
                 .expect("MockHandler::ok requires a replayable body");
             async move {
                 let mut resp = Response::new(http::StatusCode::OK, body);
-                resp.headers_mut()
-                    .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/plain; charset=utf-8"));
+                resp.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
                 Ok(resp)
             }
         })

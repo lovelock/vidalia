@@ -11,10 +11,7 @@ fn percent_decode(input: &str) -> Result<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
-                return Err(InvalidRequest::new(
-                    "invalid percent-encoding in URL userinfo",
-                )
-                .into());
+                return Err(InvalidRequest::new("invalid percent-encoding in URL userinfo").into());
             }
             let hi = (bytes[i + 1] as char).to_digit(16);
             let lo = (bytes[i + 2] as char).to_digit(16);
@@ -24,10 +21,9 @@ fn percent_decode(input: &str) -> Result<String> {
                     i += 3;
                 }
                 _ => {
-                    return Err(InvalidRequest::new(
-                        "invalid percent-encoding in URL userinfo",
-                    )
-                    .into());
+                    return Err(
+                        InvalidRequest::new("invalid percent-encoding in URL userinfo").into(),
+                    );
                 }
             }
         } else {
@@ -80,9 +76,9 @@ pub(crate) fn resolve_uri(
     let absolute = Url::parse(raw);
     let mut url = match (base, absolute) {
         (_, Ok(url)) => url,
-        (Some(base), Err(_)) => base.join(raw).map_err(|e| {
-            InvalidRequest::with_source(format!("invalid request URI {raw:?}"), e)
-        })?,
+        (Some(base), Err(_)) => base
+            .join(raw)
+            .map_err(|e| InvalidRequest::with_source(format!("invalid request URI {raw:?}"), e))?,
         (None, Err(e)) => {
             // An absolute-path reference without a base cannot be resolved.
             return Err(InvalidRequest::with_source(
@@ -93,11 +89,9 @@ pub(crate) fn resolve_uri(
         }
     };
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(InvalidRequest::new(format!(
-            "unsupported URI scheme {:?}",
-            url.scheme()
-        ))
-        .into());
+        return Err(
+            InvalidRequest::new(format!("unsupported URI scheme {:?}", url.scheme())).into(),
+        );
     }
     if url.host_str().is_none() {
         return Err(InvalidRequest::new("request URI is missing a host").into());

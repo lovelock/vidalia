@@ -98,9 +98,7 @@ impl Body {
         let stream = http_body_util::BodyDataStream::new(self);
         Box::pin(stream)
     }
-
 }
-
 
 impl fmt::Debug for Body {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

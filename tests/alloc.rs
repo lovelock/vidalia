@@ -110,6 +110,7 @@ fn run(stack: &Stack, req: Request) -> Response {
 }
 
 #[test]
+#[allow(clippy::vec_init_then_push)]
 fn hot_path_does_not_copy_body_or_headers() {
     const LAYERS: usize = 5;
     const BODY_SIZE: usize = 256 * 1024;
@@ -133,7 +134,10 @@ fn hot_path_does_not_copy_body_or_headers() {
     let payload = Bytes::from(vec![0xAB; BODY_SIZE]);
     let payload_ptr = payload.as_ptr();
     let req = {
-        let mut req = Request::new(Method::POST, Uri::from_static("http://bench.invalid/upload"));
+        let mut req = Request::new(
+            Method::POST,
+            Uri::from_static("http://bench.invalid/upload"),
+        );
         *req.body_mut() = Body::from_bytes(payload.clone());
         req
     };
@@ -168,7 +172,10 @@ fn hot_path_does_not_copy_body_or_headers() {
         headers.insert(name, value);
     }
     let header_payload_bytes = HEADER_COUNT * HEADER_VALUE_SIZE;
-    let mut req = Request::new(Method::GET, Uri::from_static("http://bench.invalid/headers"));
+    let mut req = Request::new(
+        Method::GET,
+        Uri::from_static("http://bench.invalid/headers"),
+    );
     *req.headers_mut() = headers;
     let (response, header_measure) = measure(|| run(&stack, req));
     assert_eq!(
@@ -184,4 +191,72 @@ fn hot_path_does_not_copy_body_or_headers() {
         header_measure.bytes
     );
     assert_eq!(response.headers().len(), HEADER_COUNT);
+
+    // Inactive built-in layers must be skipped before their futures are
+    // boxed, leaving only the terminal handler's BoxFuture allocation.
+    // Kept in this same `#[test]` because the counting allocator is global:
+    // parallel test threads would contaminate the measurement.
+    {
+        #[cfg(feature = "cookies")]
+        use vidalia::middleware::Cookies;
+        #[cfg(any(
+            feature = "decompress",
+            feature = "gzip",
+            feature = "deflate",
+            feature = "brotli",
+            feature = "zstd"
+        ))]
+        use vidalia::middleware::Decompress;
+        #[cfg(feature = "redirect")]
+        use vidalia::middleware::Redirect;
+        #[cfg(feature = "retry")]
+        use vidalia::middleware::Retry;
+        use vidalia::middleware::{HttpErrors, RedirectPolicy};
+
+        let mut layers: Vec<Arc<dyn Middleware>> = Vec::new();
+        layers.push(Arc::new(HttpErrors::new()));
+        #[cfg(feature = "retry")]
+        layers.push(Arc::new(Retry::new()));
+        #[cfg(feature = "redirect")]
+        layers.push(Arc::new(Redirect::new()));
+        #[cfg(feature = "cookies")]
+        layers.push(Arc::new(Cookies::new()));
+        #[cfg(any(
+            feature = "decompress",
+            feature = "gzip",
+            feature = "deflate",
+            feature = "brotli",
+            feature = "zstd"
+        ))]
+        layers.push(Arc::new(Decompress::new()));
+
+        let handler = handler_fn(|_req: Request, _opts: Options| async move {
+            Ok::<_, vidalia::AsyncError>(Response::empty(StatusCode::OK))
+        });
+        let stack = Stack::new(layers, Arc::new(handler));
+
+        let mut opts = Options::default();
+        opts.http_errors = false;
+        opts.retry = None;
+        opts.redirect = RedirectPolicy::disabled();
+        #[cfg(feature = "cookies")]
+        {
+            opts.cookie_store = None;
+        }
+        opts.decompress = false;
+
+        let req = Request::new(Method::GET, Uri::from_static("http://bench.invalid/"));
+        let (result, measure) = measure(|| {
+            stack
+                .execute(req, opts)
+                .now_or_never()
+                .expect("pipeline should be ready")
+                .expect("request should succeed")
+        });
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(
+            measure.allocations, 1,
+            "inactive built-in layers must be skipped, leaving only the handler BoxFuture"
+        );
+    }
 }

@@ -84,8 +84,10 @@ impl RequestSpec {
         let bytes = serde_json::to_vec(value).map_err(|e| {
             InvalidRequest::with_source(format!("failed to serialize JSON body: {e}"), e)
         })?;
-        self.headers
-            .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        self.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         self.body = Body::from_bytes(bytes);
         Ok(self)
     }
@@ -190,17 +192,22 @@ impl RequestSpec {
         self
     }
 
-    pub(crate) async fn build(self, config: &BuilderConfig) -> Result<(CoreRequest, Options)> {
+    pub(crate) async fn build(mut self, config: &BuilderConfig) -> Result<(CoreRequest, Options)> {
         if let Some(err) = self.pending_error {
             return Err(err);
         }
         let (mut url, userinfo) = resolve_uri(config.base_uri.as_ref(), &self.uri)?;
         append_query(&mut url, &self.query);
-        let uri: Uri = url.as_str().parse().map_err(|e| {
-            InvalidRequest::with_source("failed to build request URI", e)
-        })?;
+        let uri: Uri = url
+            .as_str()
+            .parse()
+            .map_err(|e| InvalidRequest::with_source("failed to build request URI", e))?;
 
-        let mut headers = merge_headers(&config.default_headers, &self.headers);
+        let mut headers = if config.default_headers.is_empty() {
+            std::mem::take(&mut self.headers)
+        } else {
+            merge_headers(&config.default_headers, &self.headers)
+        };
         if let Some((username, password)) = userinfo {
             if !headers.contains_key(AUTHORIZATION) {
                 insert_basic_auth(&mut headers, &username, Some(&password))?;
@@ -222,14 +229,8 @@ impl RequestSpec {
         }
 
         let version = self.options.http_version.request_version();
-        let request = CoreRequest::from_parts(
-            self.method,
-            uri,
-            headers,
-            body,
-            self.extensions,
-            version,
-        );
+        let request =
+            CoreRequest::from_parts(self.method, uri, headers, body, self.extensions, version);
         Ok((request, self.options))
     }
 }

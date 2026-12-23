@@ -381,6 +381,10 @@ fn body_known_empty(body: &Body) -> bool {
 
 #[async_trait::async_trait]
 impl Middleware for Decompress {
+    fn is_noop(&self, opts: &Options) -> bool {
+        !opts.decompress
+    }
+
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response> {
         let is_head = req.method() == Method::HEAD;
         let decompress = opts.decompress;
@@ -412,8 +416,13 @@ impl Middleware for Decompress {
             || content_length_zero
             || body_known_empty(resp.body());
         if no_body {
-            resp.headers_mut().remove(CONTENT_ENCODING);
-            resp.headers_mut().remove(CONTENT_LENGTH);
+            // HEAD and 304 responses carry no body but their headers describe
+            // the selected representation (or reusable cached metadata), so
+            // leave Content-Encoding and Content-Length intact.
+            if !is_head && status != StatusCode::NOT_MODIFIED {
+                resp.headers_mut().remove(CONTENT_ENCODING);
+                resp.headers_mut().remove(CONTENT_LENGTH);
+            }
             return Ok(resp);
         }
 

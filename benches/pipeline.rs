@@ -141,7 +141,10 @@ fn bench_body_passthrough(c: &mut Criterion) {
 fn bench_retry_clone(c: &mut Criterion) {
     let mut group = c.benchmark_group("retry_clone");
     for (label, size) in [("empty", 0usize), ("64kib", 64 * 1024)] {
-        let mut req = request(Method::POST, Body::from_bytes(Bytes::from(vec![0xAB; size])));
+        let mut req = request(
+            Method::POST,
+            Body::from_bytes(Bytes::from(vec![0xAB; size])),
+        );
         req.headers_mut()
             .insert("x-retry-bench", http::HeaderValue::from_static("1"));
         group.bench_function(label, |b| {
@@ -210,10 +213,10 @@ fn bench_blocking_facade(c: &mut Criterion) {
 
 #[cfg(feature = "hyper")]
 fn bench_hyper_util_baseline(c: &mut Criterion) {
-    use std::net::TcpListener as StdTcpListener;
-    use std::sync::mpsc;
     use hyper_util::client::legacy::Client as LegacyClient;
     use hyper_util::rt::TokioExecutor;
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use vidalia::AsyncClient;

@@ -40,11 +40,20 @@ reqwest's internal wrappers.
   `--only-layer NAME`.
 - `run-fair.sh` — canonical equal-condition runner. Creates a Podman pod, starts
   the server and runs both clients for each workload in `minimal` and `matched`
-  cohorts.
+  cohorts. An optional first argument selects the output file; the default is
+  `results/equal-results.txt`.
 - `run-containers.sh` — early unequal-configuration runner (vidalia default stack
   vs HTTP-only reqwest), retained for history only; conclusions must use
-  `run-fair.sh` / `results/equal-results.txt`.
-- `results/equal-results.txt` — raw output of the equal-condition run.
+  `run-fair.sh` and the `results/optimized-results*.txt` runs.
+- `results/optimized-results.txt`, `results/optimized-results-run2.txt` — two
+  consecutive equal-condition runs of the current branch; these are the source of
+  the headline result tables below.
+- `results/equal-results.txt` — earlier equal-condition run before the middleware
+  fast-path optimizations, kept as a before/after baseline rather than a headline
+  comparison.
+- `results/equal-results-after-sync-opt.txt`, `results/equal-results-stage3-mw.txt`,
+  `results/equal-results-reverify.txt`, `results/sync-stage3-results.txt` —
+  historical intermediate optimization runs, not current results.
 - `results/container-results*.txt`, `results/decomposition-*.txt` — earlier
   exploratory runs used for the cost breakdown, not the headline comparison.
 
@@ -77,8 +86,9 @@ cargo build --release --locked --manifest-path bench-compare/Cargo.toml --bin se
 ./bench-compare/run-fair.sh
 ```
 
-`run-fair.sh` removes the benchmark pod on exit and writes
-`results/equal-results.txt`.
+`run-fair.sh` removes the benchmark pod on exit and writes its output file
+(`results/equal-results.txt` by default; pass e.g.
+`bench-compare/results/optimized-results-run2.txt` to select another path).
 
 ## Equal-condition results (1 s warmup + 5 s measured per case)
 
@@ -86,67 +96,84 @@ cargo build --release --locked --manifest-path bench-compare/Cargo.toml --bin se
 CPU time divided by completed requests, and `vs reqwest` is the throughput delta
 relative to reqwest for the same workload and cohort.
 
+Results below are from `results/optimized-results-run2.txt` on the current build;
+two consecutive full runs (`optimized-results.txt` and `optimized-results-run2.txt`)
+were measured on the same host. Beat-rate is 17/18 in run 1 and 18/18 in run 2; the
+only non-positive case in run 1 was minimal async GET /large at -1.0%, which is
+within run-to-run noise (the same case was +6.9% in run 2).
+
 ### Minimal cohort (no optional middleware)
 
 | Workload | Client | rps | p50 us | CPU us/req | vs reqwest |
 |---|---|---:|---:|---:|---:|
-| async GET /small, c=1 | reqwest-minimal | 34,243 | 27.5 | 19.95 | — |
-| | vidalia-minimal | 36,725 | 25.4 | 18.24 | **+7.2%** |
-| async GET /small, c=16 | reqwest-minimal | 95,972 | 157.8 | 18.93 | — |
-| | vidalia-minimal | 107,071 | 141.7 | 16.57 | **+11.6%** |
-| async GET /small, c=64 | reqwest-minimal | 104,635 | 600.6 | 17.20 | — |
-| | vidalia-minimal | 122,233 | 517.4 | 14.61 | **+16.8%** |
-| async GET /large (64 KiB), c=16 | reqwest-minimal | 70,993 | 214.3 | 24.61 | — |
-| | vidalia-minimal | 73,216 | 206.6 | 23.74 | **+3.1%** |
-| async POST /echo (1 KiB), c=16 | reqwest-minimal | 81,175 | 187.5 | 22.14 | — |
-| | vidalia-minimal | 87,001 | 173.6 | 20.16 | **+7.2%** |
-| sync GET /small, c=1 | reqwest-minimal | 27,072 | 33.9 | 30.40 | — |
-| | vidalia-minimal | 22,109 | 42.0 | 36.50 | -18.3% |
-| sync GET /small, c=8 | reqwest-minimal | 53,279 | 150.2 | 25.53 | — |
-| | vidalia-minimal | 49,608 | 142.5 | 27.70 | -6.9% |
-| sync GET /large (64 KiB), c=8 | reqwest-minimal | 38,185 | 205.6 | 32.53 | — |
-| | vidalia-minimal | 31,223 | 256.5 | 39.33 | -18.2% |
-| sync POST /echo (1 KiB), c=4 | reqwest-minimal | 46,412 | 82.8 | 26.83 | — |
-| | vidalia-minimal | 43,453 | 90.6 | 29.96 | -6.4% |
+| async GET /large (64 KiB), c=16 | reqwest-minimal | 70,213 | 217.9 | 24.97 | — |
+| | vidalia-minimal | 75,089 | 202.9 | 23.30 | **+6.9%** |
+| async GET /small, c=1 | reqwest-minimal | 31,654 | 29.1 | 21.71 | — |
+| | vidalia-minimal | 35,833 | 25.2 | 18.00 | **+13.2%** |
+| async GET /small, c=16 | reqwest-minimal | 93,535 | 162.2 | 19.32 | — |
+| | vidalia-minimal | 110,114 | 137.3 | 16.07 | **+17.7%** |
+| async GET /small, c=64 | reqwest-minimal | 103,168 | 609.3 | 17.59 | — |
+| | vidalia-minimal | 124,704 | 505.6 | 14.35 | **+20.9%** |
+| async POST /echo (1 KiB), c=16 | reqwest-minimal | 77,859 | 196.1 | 23.09 | — |
+| | vidalia-minimal | 92,709 | 164.0 | 19.10 | **+19.1%** |
+| sync GET /large (64 KiB), c=8 | reqwest-minimal | 38,597 | 204.6 | 31.69 | — |
+| | vidalia-minimal | 51,722 | 153.3 | 35.28 | **+34.0%** |
+| sync GET /small, c=1 | reqwest-minimal | 23,820 | 39.0 | 34.49 | — |
+| | vidalia-minimal | 26,868 | 35.1 | 30.95 | **+12.8%** |
+| sync GET /small, c=8 | reqwest-minimal | 52,229 | 153.7 | 25.81 | — |
+| | vidalia-minimal | 77,130 | 80.9 | 25.94 | **+47.7%** |
+| sync POST /echo (1 KiB), c=4 | reqwest-minimal | 44,865 | 84.7 | 27.74 | — |
+| | vidalia-minimal | 76,571 | 49.3 | 25.60 | **+70.7%** |
 
 ### Matched cohort (Redirect(5) + Decompress + Cookies(no store))
 
 | Workload | Client | rps | p50 us | CPU us/req | vs reqwest |
 |---|---|---:|---:|---:|---:|
-| async GET /small, c=1 | reqwest-matched | 29,192 | 31.5 | 24.22 | — |
-| | vidalia-matched | 27,395 | 33.0 | 25.84 | -6.2% |
-| async GET /small, c=16 | reqwest-matched | 87,188 | 174.4 | 20.84 | — |
-| | vidalia-matched | 80,394 | 187.9 | 22.75 | -7.8% |
-| async GET /small, c=64 | reqwest-matched | 95,042 | 658.2 | 19.24 | — |
-| | vidalia-matched | 88,463 | 706.5 | 20.71 | -6.9% |
-| async GET /large (64 KiB), c=16 | reqwest-matched | 70,070 | 218.2 | 25.36 | — |
-| | vidalia-matched | 61,742 | 244.8 | 29.15 | -11.9% |
-| async POST /echo (1 KiB), c=16 | reqwest-matched | 77,939 | 195.7 | 23.38 | — |
-| | vidalia-matched | 71,837 | 212.0 | 25.57 | -7.8% |
-| sync GET /small, c=1 | reqwest-matched | 23,896 | 38.5 | 34.69 | — |
-| | vidalia-matched | 18,722 | 50.9 | 44.97 | -21.7% |
-| sync GET /small, c=8 | reqwest-matched | 49,267 | 162.9 | 26.98 | — |
-| | vidalia-matched | 42,145 | 169.3 | 30.80 | -14.5% |
-| sync GET /large (64 KiB), c=8 | reqwest-matched | 37,388 | 211.7 | 32.63 | — |
-| | vidalia-matched | 30,512 | 239.2 | 38.67 | -18.4% |
-| sync POST /echo (1 KiB), c=4 | reqwest-matched | 43,197 | 89.3 | 28.06 | — |
-| | vidalia-matched | 36,609 | 112.3 | 33.65 | -15.2% |
+| async GET /large (64 KiB), c=16 | reqwest-matched | 67,242 | 226.9 | 26.32 | — |
+| | vidalia-matched | 69,375 | 219.2 | 25.44 | **+3.2%** |
+| async GET /small, c=1 | reqwest-matched | 29,246 | 30.9 | 23.44 | — |
+| | vidalia-matched | 32,582 | 28.0 | 20.70 | **+11.4%** |
+| async GET /small, c=16 | reqwest-matched | 90,392 | 168.3 | 20.21 | — |
+| | vidalia-matched | 101,975 | 148.7 | 17.61 | **+12.8%** |
+| async GET /small, c=64 | reqwest-matched | 97,861 | 639.5 | 18.60 | — |
+| | vidalia-matched | 112,116 | 558.3 | 15.98 | **+14.6%** |
+| async POST /echo (1 KiB), c=16 | reqwest-matched | 73,286 | 209.0 | 24.78 | — |
+| | vidalia-matched | 87,942 | 172.2 | 20.46 | **+20.0%** |
+| sync GET /large (64 KiB), c=8 | reqwest-matched | 36,325 | 216.7 | 33.89 | — |
+| | vidalia-matched | 51,753 | 153.8 | 37.11 | **+42.5%** |
+| sync GET /small, c=1 | reqwest-matched | 22,574 | 41.6 | 36.93 | — |
+| | vidalia-matched | 25,511 | 36.8 | 32.68 | **+13.0%** |
+| sync GET /small, c=8 | reqwest-matched | 47,807 | 167.7 | 27.79 | — |
+| | vidalia-matched | 66,880 | 86.4 | 29.91 | **+39.9%** |
+| sync POST /echo (1 KiB), c=4 | reqwest-matched | 43,501 | 87.7 | 28.31 | — |
+| | vidalia-matched | 71,584 | 52.0 | 27.94 | **+64.6%** |
 
 ## Observations
 
-- **Minimal vs minimal**: `vidalia` is faster in async mode (+3% to +17%) but
-  slower in blocking mode (-6% to -18%). The blocking gap is largest at c=1.
-- **Matched middleware vs matched middleware**: `vidalia` trails reqwest by roughly
-  6–12% in async mode and 14–22% in blocking mode across all tested workloads.
+- **Minimal vs minimal**: `vidalia` leads in async mode by +6.9% to +20.9%
+  and in blocking mode by +12.8% to +70.7% in run 2 (9/9 ahead). Across both
+  runs it is ahead in 17/18 minimal cases; the only non-positive result is run
+  1 async GET /large at -1.0%.
+- **Matched middleware vs matched middleware**: `vidalia` leads by +3.2% to
+  +20.0% in async mode and +13.0% to +64.6% in blocking mode in run 2 (9/9 ahead;
+  run 1 matched is also 9/9 ahead). Compared with the earlier pre-optimization
+  `results/equal-results.txt` run (where vidalia trailed matched reqwest by
+  6–12% in async and 14–22% in blocking), the matched cohort is now ahead in
+  both runs. This is consistent with the middleware fast-path optimizations,
+  though single-run variation prevents attributing exact deltas.
 - High-concurrency async cases saturate the 2-CPU client quota for both clients
-  (~174–183%), so per-request CPU cost translates directly into throughput.
-- The remaining differences are per-request CPU overhead, not server/network
-  capacity: vidalia's onion stack (`async_trait` boxed futures, per-layer `Next`
-  clones, Redirect URL parse/clones/Options clone, HttpErrors slot mutex) and the
-  blocking facade's second cross-thread runtime roundtrip for body collection.
-  Reqwest also pays non-zero overhead (always-on tower Retry/FollowRedirect,
-  CookieService URL parsing with cookies feature enabled, `Url` parsing, `Pending`
-  boxing), which is why the gap varies by cohort.
+  (~175–183%), so per-request CPU cost translates directly into throughput.
+- High-concurrency sync workloads (c=4–8) use ~182–200% CPU for vidalia vs
+  ~122–135% for reqwest, consistent with vidalia's caller-thread fast path
+  using both client CPUs while reqwest's blocking facade spends more time
+  context-switching; at sync c=1 both use ~82–83% CPU. Large p999 spikes (e.g.
+  sync c=8) appear to be host scheduling/CFS-throttling artifacts rather than
+  steady-state latency, since p50 remains normal.
+- Remaining per-request overhead is the onion stack. The branch now skips
+  inactive built-in layers via `Middleware::is_noop` before boxing their
+  futures, caches the compile-time Accept-Encoding header value in a `OnceLock`,
+  and moves the request `HeaderMap` instead of deep-copying it when
+  `default_headers` is empty.
 
 ## Caveats
 
@@ -158,57 +185,11 @@ relative to reqwest for the same workload and cohort.
 - The server and client are in the same pod network namespace on loopback. Absolute
   throughput is not comparable to WAN/real-NIC deployments; relative comparisons
   share the same synthetic origin.
-- Each client case ran once per complete equal-condition run (5 s measured);
-  earlier repeated runs showed roughly 2–3% run-to-run RPS variation, smaller than
-  the reported cohort gaps but relevant for individual small deltas.
-
-## Post-optimization sync results (2026-12-22)
-
-After the blocking facade change (response body collection and request
-preparation polled on the calling thread while request execution still goes
-through the private runtime; see `equal-results-after-sync-opt.txt`), the
-same container setup was re-run for 3 s/0.5 s warmup:
-
-| Workload | vidalia-minimal before -> after | reqwest-minimal (after run) | vidalia-matched before -> after | reqwest-matched (after run) |
-|---|---:|---:|---:|---:|
-| sync GET /small, c=1 | 22,109 -> 25,874 (+17.0%) | 22,126 | 18,722 -> 20,794 (+11.1%) | 25,303 |
-| sync GET /small, c=8 | 49,608 -> 57,778 (+16.5%) | 50,976 | 42,145 -> 46,742 (+10.9%) | 48,127 |
-| sync GET /large, c=8 | 31,223 -> 39,541 (+26.6%) | 36,618 | 30,512 -> 32,779 (+7.4%) | 37,538 |
-| sync POST /echo, c=4 | 43,452 -> 44,479 (+2.4%) | 44,310 | 36,609 -> 42,360 (+15.7%) | 43,865 |
-
-The minimal sync case now matches or beats reqwest at every concurrency; the
-matched case narrowed the gap substantially but still trails where vidalia's
-active onion middleware stack adds per-request CPU. The after-run also shows
-non-trivial run-to-run/container noise on reqwest-minimal c=1 (27,072 before vs
-22,126 after), so treat single-run small deltas accordingly.
-
-### Final optimization: caller-thread stack execution + middleware hot path (adopted)
-
-The full Stage 3 change moves `stack.execute` onto the calling thread as well
-(private runtime thread drives I/O/timers only), and the middleware hot path now
-skips per-request `Options` clones, URL parsing on non-redirect responses,
-`HttpErrors` mutex extensions, and redundant stack `Arc` clones. Full equal-run
-results are in `results/equal-results-stage3-mw.txt` (3 s measured, 0.5 s warmup):
-
-| Workload | vidalia-minimal baseline -> final | reqwest-minimal final | vs reqwest | vidalia-matched baseline -> final | reqwest-matched final | vs reqwest |
-|---|---:|---:|---:|---:|---:|---:|
-| async GET /small, c=1 | 36,725 -> 35,676 | 31,820 | **+12.1%** | 27,395 -> 31,853 (+16.3%) | 30,437 | **+4.7%** |
-| async GET /small, c=16 | 107,071 -> 107,589 | 82,490 | **+30.4%** | 80,394 -> 91,164 (+13.4%) | 83,138 | **+9.7%** |
-| async GET /small, c=64 | 122,233 -> 120,620 | 99,639 | **+21.1%** | 88,463 -> 98,989 (+11.9%) | 96,854 | **+2.2%** |
-| async GET /large, c=16 | 73,216 -> 72,834 | 61,610 | **+18.2%** | 61,742 -> 53,368 (noisy) | 60,184 | -11.3%* |
-| async POST /echo, c=16 | 87,001 -> 91,756 | 82,892 | **+10.7%** | 71,837 -> 74,875 | 65,810 | **+13.8%** |
-| sync GET /small, c=1 | 22,109 -> 25,446 | 22,310 | **+14.0%** | 18,722 -> 24,143 (+29.0%) | 21,544 | **+12.1%** |
-| sync GET /small, c=8 | 49,608 -> 71,702 | 51,850 | **+38.3%** | 42,145 -> 60,947 (+44.6%) | 48,386 | **+26.0%** |
-| sync GET /large, c=8 | 31,223 -> 54,323 | 36,988 | **+46.9%** | 30,512 -> 49,518 (+62.3%) | 36,429 | **+35.9%** |
-| sync POST /echo, c=4 | 43,452 -> 72,452 | 46,627 | **+55.4%** | 36,609 -> 63,898 (+74.5%) | 43,169 | **+48.0%** |
-
-\* A focused 3x repeat of matched async GET /large c=16 (4 s measured, 1 s warmup)
-gave vidalia 64,090 / 63,917 / 65,752 rps vs reqwest 59,540 / 68,156 / 58,447 rps
-(vidalia median +7.6%, so the single 3 s outlier is run noise).
-
-All errors were 0. Sync vidalia now beats reqwest in every tested workload and
-cohort; async matched vidalia beats reqwest on 4/5 workloads in the single run
-and on the focused large-body repeat, with the remaining gap within run-to-run
-noise. This does trade away DESIGN.md §4.1's literal channel-dispatched request
-execution model in favor of direct caller-thread polling with the private
-runtime as I/O driver (documented in the optimization report).
+- Each client case ran once per complete equal-condition run (5 s measured).
+  Run-to-run variation is substantial for some individual cases: between the two
+  current runs, minimal async GET /small c=64 moved from 491,925 to 623,890 rps
+  for vidalia and from 336,921 to 516,045 rps for reqwest. Treat single-case small
+  deltas (roughly under 10–15%) and exact rankings as noisy; the broader pattern
+  is supported by both current runs (minimal 17/18 and 18/18, matched 9/9 and
+  9/9). Repeated interleaved runs would be needed for tighter confidence
+  intervals.

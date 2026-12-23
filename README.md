@@ -2,7 +2,7 @@
 
 `vidalia` 是一个以 **洋葱中间件（onion middleware）** 为核心的 Rust HTTP 客户端：
 
-- 默认提供**同步阻塞**门面 `Client`（内部自带单线程 Tokio runtime，不向调用方暴露 async 签名）；同时提供共享同一套中间件与配置模型的异步门面 `AsyncClient`。
+- 默认提供**同步阻塞**门面 `Client`（调用线程驱动请求与响应体，私有单线程 Tokio runtime 在后台驱动 I/O 与定时器，不向调用方暴露 async 签名）；同时提供共享同一套中间件与配置模型的异步门面 `AsyncClient`。
 - 中间件是普通的 `async` trait 实现或闭包（`Middleware` / `Next`），每层拿到拥有的 `Request` 和 `Options`，原地修改后按值 move 给下一层；响应沿原路返回。`Next` 可克隆、`'static`、可调用 0..n 次，因此重试、重定向、请求对冲等策略都能写成普通业务中间件。
 - 不引入 `tower` / `Service` / `Layer`，协议栈直接基于 `hyper` + `hyper-util`（HTTP/1.1、HTTP/2、连接池、流式 body），TLS 默认用 `rustls`（`hyper-rustls`），也可选 `native-tls`。
 - 零拷贝热路径：正常请求不会复制 body 字节，也不会深拷贝整份请求 headers（`tests/alloc.rs` 用计数分配器做回归门禁）。
@@ -18,12 +18,12 @@ HttpErrors → Retry → Redirect → Cookies → [用户 .push 的中间件，�
 ```
 
 - `HttpErrors`：把 4xx/5xx 转成 `Error::HttpStatus` 并保留响应，便于 `err.response()?.text()?`。
-- `Retry`：在 `Options.retry` 配置时对幂等请求的重试，按策略重放可重放 body；响应体在重试前做有界丢弃（最多 64 KiB / 250 ms）。所有 `Ok` 返回都会写入 `RetryCount`（包含不可重放 body 的 0 次重试提前返回），`Err` 没有响应可挂载扩展。`Retry-After` 会被 `max_delay` 截断。
+- `Retry`：在 `Options.retry` 配置时对幂等请求的重试，按策略重放可重放 body；响应体在重试前做有界丢弃（最多 64 KiB / 250 ms）。策略生效时所有 `Ok` 返回都会写入 `RetryCount`（包含不可重放 body 的 0 次重试提前返回），`Err` 没有响应可挂载扩展；未配置策略时该层被跳过。`Retry-After` 会被 `max_delay` 截断。
 - `Redirect`：跟随 301/302/303/307/308，支持相对 `Location`、跨域剥离敏感头、跳数限制，写入 `RedirectHistory` 扩展。
 - `Cookies`：通过 `CookieStore`（内置 `MemoryCookieStore`）维护请求/响应 Cookie；来自非 HTTPS 源的 `Secure` Cookie 会被忽略且不会覆盖已有 Cookie，拒绝单标签 TLD 形式 `Domain`（不含完整公共后缀列表）。
-- `Decompress`：在应用层看到响应前按 `Content-Encoding` 流式解码 gzip/deflate/brotli/zstd，不整段缓冲；`deflate` 按 RFC 1950 zlib 解码（兼容 raw deflate 回退），空响应/HEAD/204/304/`Content-Length: 0` 不经解码器，解码流中携带的 `Timeout`/`Body` 等错误类型会原样传播。
+- `Decompress`：在应用层看到响应前按 `Content-Encoding` 流式解码 gzip/deflate/brotli/zstd，不整段缓冲；`deflate` 按 RFC 1950 zlib 解码（兼容 raw deflate 回退）。存在 `Content-Encoding` 时空响应/HEAD/204/304/`Content-Length: 0` 不经解码器；其中 HEAD 与 304 保留描述所选表示的 `Content-Encoding`/`Content-Length`，204/1xx 及其他已知空 body 响应仍移除这两个头。解码流中携带的 `Timeout`/`Body` 等错误类型会原样传播。
 - 用户 `.push()` 的中间件位于内置策略与 `Decompress` 之间，因此每次重试/重定向都会重新经过它，且它看到的是已解压的流式响应。
-- `.without_default_middleware()` 可关闭默认内置层，再手动 `push(HttpErrors)`、`push(Retry)` 等。
+- `.without_default_middleware()` 可关闭默认内置层，再手动 `push(HttpErrors)`、`push(Retry)` 等；默认栈中无对应配置的内置层通过 `Middleware::is_noop(&opts)` 在调度时跳过（不装箱其 future）。
 
 ## Cargo features
 
@@ -199,7 +199,7 @@ fn main() -> Result<(), vidalia::Error> {
 - 响应体包装保留 `HttpBody::is_end_stream` / `size_hint`：空响应体（204/304/HEAD、`Content-Length: 0` 或直接 `Body::Empty`）即使调用方不读取 body 直接 drop，也会立即归还手动池中的连接。相反，由新建 HTTP/1.1 连接（直连、TLS 或经代理的手动路径）承载的非空响应体若未读完就随响应一起 drop，连接会被保守地中止并关闭底层 socket，不会归还连接池，避免半读连接被后续请求复用；完整读完响应体后才归还 sender，读取 body 出错则丢弃该连接。`on_stats` 会在响应体读取完成、出错或响应提前 drop 时收尾一次，并记录真实的连接建立耗时 `connect_time`。
 - 阻塞门面 `Response` 的 `bytes()` 在失败后缓存可重放的错误（保留 `source` 链与内层已知错误类型：重复/并发调用仍可用 `is_timeout`/`is_connect`/`is::<E>()`/`downcast_ref::<E>()` 判别；标准 `std::error::Error::source()` 链上的 `downcast_ref` 也能访问原始内层错误对象，内部 `SharedSource` 包装在标准 `source()` 链中被透明跳过，不产生重复展示文本节点），重复/并发调用返回同一错误；失败后 `into_body()`/`into_reader()` 重放错误流而不是返回空 body；`SyncBodyReader::read` 返回的 `io::Error` 保留错误 kind（超时为 `TimedOut`、连接失败为 `ConnectionAborted`、其他为 `Other`）及完整 source 链与嵌套类型。Response 持有 runtime 的 `Arc`，drop `Client` 后仍可读取。降级约定：`CoreError::HttpStatus(HttpStatusError)` 内含非 `Sync` 的 `Response`/流式 body，无法作为 `Box<dyn Error + Send + Sync>` 的 source 对象保留；`io_error_from_core` 将其降级为 `BodyError`（消息包含状态码与文本），其 status/method/uri 仍可从消息读取，标准 source 链中可 downcast 到 `BodyError` 而非 `HttpStatusError`。
 - 阻塞门面的请求准备、中间件栈执行与响应体读取直接由调用线程驱动（期间进入私有 runtime handle 以保留 Tokio 定时器/IO 上下文），私有后台线程只负责驱动传输 I/O 与定时器任务；多个同步调用线程因此并行执行各自的请求 future，不再把一个 client 的所有请求串行派发到后台 runtime。`Response` 与 `SyncBodyReader` 仍持有 runtime 的 `Arc`，drop `Client` 后仍可读取。
-- 中间件热路径避免了对所有请求做无关工作：`HttpErrors` 只在启用时克隆 method/uri 并通过请求内部标志标记，不再逐请求创建 `Arc<Mutex<...>>` 槽位；`Redirect` 只在真正收到可跟随的 `Location` 时才解析 URL，并把最终请求信息以内部扩展仅附加在启用错误转换的错误响应上，由 `HttpErrors` 在包装 `HttpStatusError` 前移除；`Decompress` 不逐请求克隆 `Options` 且无 `Content-Encoding` 时直接放行；`Stack` 用单个共享 `Chain` 并以空层快速路径执行。
+- 中间件热路径避免了对所有请求做无关工作：`HttpErrors` 只在启用时克隆 method/uri 并通过请求内部标志标记，不再逐请求创建 `Arc<Mutex<...>>` 槽位；`Redirect` 只在真正收到可跟随的 `Location` 时才解析 URL，并把最终请求信息以内部扩展仅附加在启用错误转换的错误响应上，由 `HttpErrors` 在包装 `HttpStatusError` 前移除；`Decompress` 不逐请求克隆 `Options` 且无 `Content-Encoding` 时直接放行；`Next::run` 对 `is_noop(&opts)` 为真的内置层（关闭 `HttpErrors`、无 `retry` 策略、不跟随重定向、无 cookie store、关闭解压）在装箱 future 前直接跳过；`Accept-Encoding` 头值按编译期启用的 codec 用 `OnceLock` 缓存；默认请求头为空时请求构造直接 move `HeaderMap`，不做整表深拷贝；`Stack` 用单个共享 `Chain` 并以空层快速路径执行。
 - 重定向的 `HttpStatusError` 记录最终请求（含重定向后的）method/uri；最终请求信息通过请求作用域的 `http_errors_enabled` 内部标志与仅错误响应使用的 `FinalRequestInfo` 传给 `HttpErrors`，不会在正常响应或自定义栈响应上残留内部扩展，因此 `http_errors(false)` 或自定义栈（如只挂 `Redirect` 不挂 `HttpErrors`）都不会泄漏内部扩展；重定向 `Location` 的 userinfo 仅在调用方未显式设置 `Authorization` 时才转为 Basic。
 
 ```rust
@@ -240,6 +240,7 @@ cargo test --doc
 
 # 基准（criterion：0/1/5/10 层空中间件、header 修改层（预构造 HeaderName）、body 直通（Bytes/Stream 真实消费）、请求 try_clone 重试成本、阻塞门面（默认栈/minimal/reader 调用线程路径）、裸 hyper-util 与本地 loopback 上 async/blocking 基线）
 cargo bench --bench pipeline
+# 与 reqwest 的等条件 Podman 容器基准及结果见 bench-compare/README.md
 
 # 检查
 cargo check
@@ -248,12 +249,12 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo check --examples
 ```
 
-测试覆盖洋葱顺序与短路、重试、重定向、http_errors、流式解压（zlib/raw deflate、空体、错误传播）、Cookie、History、代理（HTTP 转发 + CONNECT 隧道 + 大响应头/407）、同步/异步门面、TLS 配置、纯 `std::net` 最小本地 HTTP/1.1 server 上的真实 TCP 端到端往返（`tests/local_server_e2e.rs`）与计数分配器零拷贝回归门禁（`tests/alloc.rs`）。
+测试覆盖洋葱顺序与短路、重试、重定向、http_errors、流式解压（zlib/raw deflate、空体及 HEAD/304 头保留、错误传播）、Cookie、History、代理（HTTP 转发 + CONNECT 隧道 + 大响应头/407）、同步/异步门面、TLS 配置、纯 `std::net` 最小本地 HTTP/1.1 server 上的真实 TCP 端到端往返（`tests/local_server_e2e.rs`）与计数分配器零拷贝及内置空操作层跳过回归门禁（`tests/alloc.rs`）。
 
 ### 默认 features 与 `--all-features` 的测试覆盖
 
 - **默认 features**（`blocking,hyper,rustls-tls,http2,redirect,retry,cookies,decompress,json`）下 `cargo test` 运行：
-  - `tests/alloc.rs`（1 条，计数分配器零拷贝门禁）
+  - `tests/alloc.rs`（1 条，计数分配器零拷贝与内置空操作层跳过门禁）
   - `tests/mvp.rs`（默认 18 条；按已启用 feature 运行 MVP/管线/解压/重试/重定向/Cookie 用例）
   - `tests/pipeline.rs`（11 条；已改为使用测试内本地 handler，不再依赖 `mock` feature）
   - `tests/local_server_e2e.rs`（5 条；纯 `std::net::TcpListener` 最小本地 HTTP/1.1 server 绑定 `127.0.0.1:0`，真实 TCP 上验证阻塞/异步门面、builder 的 query/header/Bearer/Basic/JSON/form、chunked 流式上传下载、重试/重定向/Cookie/`http_errors` 与 gzip 流式解码，全程不依赖闭包 handler 或外网）

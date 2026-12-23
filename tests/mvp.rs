@@ -92,11 +92,9 @@ async fn onion_orders_layers_and_allows_short_circuit() {
             Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, "unreachable"))
         }
     });
-    let short_circuit = middleware_fn(
-        |_req: Request, _opts: Options, _next: Next| async move {
-            Ok::<_, CoreError>(CoreResponse::new(StatusCode::IM_A_TEAPOT, "short"))
-        },
-    );
+    let short_circuit = middleware_fn(|_req: Request, _opts: Options, _next: Next| async move {
+        Ok::<_, CoreError>(CoreResponse::new(StatusCode::IM_A_TEAPOT, "short"))
+    });
     let short_client = AsyncClient::builder()
         .without_default_middleware()
         .push(short_circuit)
@@ -175,10 +173,7 @@ async fn retry_retries_replayable_request_and_records_count() {
                     .unwrap()
                     .push(String::from_utf8_lossy(&body).into_owned());
                 if attempt < 3 {
-                    Ok::<_, CoreError>(CoreResponse::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "busy",
-                    ))
+                    Ok::<_, CoreError>(CoreResponse::new(StatusCode::SERVICE_UNAVAILABLE, "busy"))
                 } else {
                     Ok(CoreResponse::new(StatusCode::OK, "ok"))
                 }
@@ -230,10 +225,7 @@ async fn retry_skips_non_idempotent_by_default() {
         let attempts = attempts_handler.clone();
         async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, CoreError>(CoreResponse::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "busy",
-            ))
+            Ok::<_, CoreError>(CoreResponse::new(StatusCode::SERVICE_UNAVAILABLE, "busy"))
         }
     });
 
@@ -564,7 +556,10 @@ async fn decompress_can_be_disabled_per_request() {
             .and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
-    assert_eq!(resp.bytes().await.expect("bytes").as_ref(), encoded.as_slice());
+    assert_eq!(
+        resp.bytes().await.expect("bytes").as_ref(),
+        encoded.as_slice()
+    );
 }
 
 #[cfg(all(feature = "decompress", feature = "gzip"))]
@@ -718,8 +713,10 @@ async fn mock_handler_supports_full_pipeline_without_network() {
     let mock = MockHandler::handler(|req: Request, _opts: Options| async move {
         let body = req.into_body().collect().await?;
         let mut resp = CoreResponse::new(StatusCode::CREATED, body);
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         Ok::<_, CoreError>(resp)
     });
     let records = mock.record_requests();
@@ -754,10 +751,7 @@ async fn mock_handler_supports_full_pipeline_without_network() {
             .and_then(|v| v.to_str().ok()),
         Some("yes")
     );
-    assert_eq!(
-        recorded[0].body.as_deref(),
-        Some(&b"{\"a\":1}"[..])
-    );
+    assert_eq!(recorded[0].body.as_deref(), Some(&b"{\"a\":1}"[..]));
 }
 
 #[test]
@@ -778,11 +772,8 @@ fn blocking_facade_runs_middleware_pipeline_and_returns_response() {
                 .unwrap_or("")
                 .to_string();
             let body = req.into_body().collect().await?;
-            *seen.lock().unwrap() = Some((
-                method,
-                uri,
-                String::from_utf8_lossy(&body).into_owned(),
-            ));
+            *seen.lock().unwrap() =
+                Some((method, uri, String::from_utf8_lossy(&body).into_owned()));
             let mut resp = CoreResponse::new(StatusCode::CREATED, "created");
             resp.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
@@ -809,7 +800,10 @@ fn blocking_facade_runs_middleware_pipeline_and_returns_response() {
         .send()
         .expect("blocking send");
     assert_eq!(resp.status(), StatusCode::CREATED);
-    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/plain");
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain"
+    );
     assert_eq!(resp.text().expect("text"), "created");
     let (method, uri, body) = seen.lock().unwrap().clone().expect("handler seen");
     assert_eq!(method, Method::POST);
@@ -824,16 +818,16 @@ fn blocking_facade_http_error_retains_sync_response() {
     let handler = handler_fn(|_req: Request, _opts: Options| async move {
         Ok::<_, CoreError>(CoreResponse::new(StatusCode::NOT_FOUND, "nope"))
     });
-    let client = Client::builder()
-        .handler(handler)
-        .build()
-        .expect("client");
+    let client = Client::builder().handler(handler).build().expect("client");
     let err = client
         .get("https://example.test/missing")
         .send()
         .expect_err("404 must be an error");
     assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
-    assert_eq!(err.response().and_then(|r| r.text().ok()).as_deref(), Some("nope"));
+    assert_eq!(
+        err.response().and_then(|r| r.text().ok()).as_deref(),
+        Some("nope")
+    );
 }
 
 #[cfg(feature = "hyper")]

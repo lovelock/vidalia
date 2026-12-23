@@ -22,8 +22,7 @@ fn core_error_types_are_exported_from_crate_root() {
 
 #[test]
 fn r8_base_uri_rejects_userinfo() {
-    let Err(err) = vidalia::AsyncClient::builder()
-        .base_uri("http://alice:secret@127.0.0.1:1/")
+    let Err(err) = vidalia::AsyncClient::builder().base_uri("http://alice:secret@127.0.0.1:1/")
     else {
         panic!("base_uri with userinfo must be rejected");
     };
@@ -73,13 +72,13 @@ mod network_tests {
     use tokio::task::JoinHandle;
     #[cfg(feature = "redirect")]
     use vidalia::core::error::HttpStatusError;
-    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
-    use vidalia::core::error::TlsError;
     #[cfg(any(feature = "rustls-tls", feature = "native-tls", feature = "http2"))]
     use vidalia::core::error::TimeoutPhase;
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    use vidalia::core::error::TlsError;
+    use vidalia::AsyncClient;
     #[cfg(feature = "http2")]
     use vidalia::HttpVersionPreference;
-    use vidalia::AsyncClient;
     #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
     use vidalia::TlsBackend;
 
@@ -105,7 +104,11 @@ mod network_tests {
 
     async fn spawn_origin(
         body: &'static str,
-    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<String>>>,
+        JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let records = Arc::new(Mutex::new(Vec::new()));
@@ -141,9 +144,7 @@ mod network_tests {
             let _ = read_head(&mut stream).await;
             tokio::time::sleep(Duration::from_millis(250)).await;
             let _ = stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
             let _ = stream.shutdown().await;
         });
@@ -207,9 +208,7 @@ mod network_tests {
             let head = read_head(&mut stream).await;
             *slot.lock().unwrap() = Some(head);
             let _ = stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
             let _ = stream.shutdown().await;
         });
@@ -232,7 +231,12 @@ mod network_tests {
         assert_eq!(resp.text().await.unwrap(), "ok");
         server.await.unwrap();
 
-        let head = head_slot.lock().unwrap().clone().unwrap().to_ascii_lowercase();
+        let head = head_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .to_ascii_lowercase();
         assert!(head.contains("content-length: 5"), "head was: {head}");
         assert!(!head.contains("transfer-encoding"), "head was: {head}");
         assert!(stats_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
@@ -257,8 +261,14 @@ mod network_tests {
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("host:"))
             .unwrap();
-        assert!(!host_line.contains("alice"), "host leaked userinfo: {host_line}");
-        assert!(!host_line.contains('@'), "host leaked userinfo: {host_line}");
+        assert!(
+            !host_line.contains("alice"),
+            "host leaked userinfo: {host_line}"
+        );
+        assert!(
+            !host_line.contains('@'),
+            "host leaked userinfo: {host_line}"
+        );
     }
 
     #[cfg(feature = "redirect")]
@@ -296,7 +306,10 @@ mod network_tests {
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("host:"))
             .unwrap();
-        assert!(!host_line.contains("stale.example"), "host was: {host_line}");
+        assert!(
+            !host_line.contains("stale.example"),
+            "host was: {host_line}"
+        );
         assert!(
             host_line.contains(&target_addr.port().to_string()),
             "host was: {host_line}"
@@ -330,13 +343,10 @@ mod network_tests {
         let client = AsyncClient::builder().build().unwrap();
         let start_url = format!("http://127.0.0.1:{}/start", redirect_addr.port());
         let started = Instant::now();
-        let resp = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.get(&start_url).send(),
-        )
-        .await
-        .expect("redirect must not hang draining a huge body")
-        .expect("redirect succeeds");
+        let resp = tokio::time::timeout(Duration::from_secs(2), client.get(&start_url).send())
+            .await
+            .expect("redirect must not hang draining a huge body")
+            .expect("redirect succeeds");
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "final");
         assert!(started.elapsed() < Duration::from_millis(1500));
@@ -700,8 +710,11 @@ mod network_tests {
         server.join().unwrap();
     }
 
-    async fn spawn_keepalive_origin(
-    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>, JoinHandle<()>) {
+    async fn spawn_keepalive_origin() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -719,9 +732,7 @@ mod network_tests {
                             break;
                         }
                         if stream
-                            .write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
-                            )
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                             .await
                             .is_err()
                         {
@@ -768,9 +779,7 @@ mod network_tests {
             let _ = read_head(&mut stream).await;
             tokio::time::sleep(Duration::from_millis(250)).await;
             let _ = stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
             let _ = stream.shutdown().await;
         });
@@ -796,9 +805,7 @@ mod network_tests {
             let head = read_head(&mut stream).await;
             *slot.lock().unwrap() = Some(head);
             let _ = stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv6",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv6")
                 .await;
             let _ = stream.shutdown().await;
         });
@@ -811,7 +818,12 @@ mod network_tests {
         let resp = client.get(&url).send().await.expect("IPv6 manual connect");
         assert_eq!(resp.text().await.unwrap(), "v6");
         server.await.unwrap();
-        let head = head_slot.lock().unwrap().clone().unwrap().to_ascii_lowercase();
+        let head = head_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .to_ascii_lowercase();
         assert!(head.starts_with("get /v6 http/1.1"), "head was: {head}");
         assert!(
             head.contains(&format!("host: [::1]:{}", addr.port())),
@@ -900,7 +912,9 @@ mod network_tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_head(&mut stream).await;
             let _ = stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             let _ = stream.shutdown().await;
         });
@@ -987,7 +1001,10 @@ mod network_tests {
             .send()
             .await
             .expect_err("HTTPS requires TLS support");
-        assert!(err.is::<vidalia::TlsError>(), "expected TlsError, got {err}");
+        assert!(
+            err.is::<vidalia::TlsError>(),
+            "expected TlsError, got {err}"
+        );
         assert!(err.to_string().contains("feature"), "err was: {err}");
     }
 
@@ -1027,16 +1044,8 @@ mod network_tests {
     #[tokio::test]
     async fn r12_manual_path_returns_empty_body_connections_to_pool() {
         let cases: [(&str, bool, &'static [u8]); 4] = [
-            (
-                "204",
-                false,
-                b"HTTP/1.1 204 No Content\r\n\r\n",
-            ),
-            (
-                "304",
-                false,
-                b"HTTP/1.1 304 Not Modified\r\n\r\n",
-            ),
+            ("204", false, b"HTTP/1.1 204 No Content\r\n\r\n"),
+            ("304", false, b"HTTP/1.1 304 Not Modified\r\n\r\n"),
             (
                 "cl0",
                 false,
@@ -1106,8 +1115,7 @@ mod network_tests {
                 .expect_err("silent server must hit connect timeout");
             let elapsed = started.elapsed();
             assert!(
-                elapsed >= Duration::from_millis(100)
-                    && elapsed < Duration::from_millis(500),
+                elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(500),
                 "with_total={with_total}: elapsed {elapsed:?}, err {err}"
             );
             let timeout = err
@@ -1181,7 +1189,10 @@ mod network_tests {
             !final_head.contains("authorization: basic"),
             "Location userinfo replaced explicit Authorization: {final_head}"
         );
-        assert!(!final_head.contains("alice"), "leaked userinfo: {final_head}");
+        assert!(
+            !final_head.contains("alice"),
+            "leaked userinfo: {final_head}"
+        );
         assert!(!final_head.contains('@'), "leaked userinfo: {final_head}");
     }
 
@@ -1257,7 +1268,9 @@ mod network_tests {
                             let response = http::Response::builder()
                                 .status(200)
                                 .header("content-type", "text/plain")
-                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"pong")))
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    b"pong",
+                                )))
                                 .unwrap();
                             Ok::<_, std::convert::Infallible>(response)
                         },
@@ -1277,11 +1290,8 @@ mod network_tests {
     #[tokio::test]
     async fn high1_h2_slow_response_head_is_bounded_only_by_total_timeout() {
         // connect_timeout 150ms, total 1000ms, slow response 300ms: succeeds.
-        let (addr, accepts, server) = spawn_h2_test_origin(
-            Duration::from_millis(300),
-            Duration::ZERO,
-        )
-        .await;
+        let (addr, accepts, server) =
+            spawn_h2_test_origin(Duration::from_millis(300), Duration::ZERO).await;
         let client = AsyncClient::builder()
             .http_version(HttpVersionPreference::Http2PriorKnowledge)
             .connect_timeout(Duration::from_millis(150))
@@ -1306,11 +1316,8 @@ mod network_tests {
         server.abort();
 
         // connect_timeout 150ms, no total timeout: slow response succeeds.
-        let (addr, _accepts, server) = spawn_h2_test_origin(
-            Duration::from_millis(300),
-            Duration::ZERO,
-        )
-        .await;
+        let (addr, _accepts, server) =
+            spawn_h2_test_origin(Duration::from_millis(300), Duration::ZERO).await;
         let client = AsyncClient::builder()
             .http_version(HttpVersionPreference::Http2PriorKnowledge)
             .connect_timeout(Duration::from_millis(150))
@@ -1325,11 +1332,8 @@ mod network_tests {
         server.abort();
 
         // connect_timeout 150ms, total 100ms: total wins and reports ResponseHead.
-        let (addr, _accepts, server) = spawn_h2_test_origin(
-            Duration::from_millis(300),
-            Duration::ZERO,
-        )
-        .await;
+        let (addr, _accepts, server) =
+            spawn_h2_test_origin(Duration::from_millis(300), Duration::ZERO).await;
         let client = AsyncClient::builder()
             .http_version(HttpVersionPreference::Http2PriorKnowledge)
             .connect_timeout(Duration::from_millis(150))
@@ -1351,11 +1355,8 @@ mod network_tests {
         server.abort();
 
         // connect_timeout 800ms > total 100ms: total wins, phase is ResponseHead.
-        let (addr, _accepts, server) = spawn_h2_test_origin(
-            Duration::from_millis(300),
-            Duration::ZERO,
-        )
-        .await;
+        let (addr, _accepts, server) =
+            spawn_h2_test_origin(Duration::from_millis(300), Duration::ZERO).await;
         let client = AsyncClient::builder()
             .http_version(HttpVersionPreference::Http2PriorKnowledge)
             .connect_timeout(Duration::from_millis(800))
@@ -1402,11 +1403,8 @@ mod network_tests {
         // First connection stalls before response headers; first request times
         // out. It must NOT have been pooled, so the next request opens a new
         // connection and succeeds even though the timeout is short.
-        let (addr, accepts, server) = spawn_h2_test_origin(
-            Duration::from_secs(3),
-            Duration::ZERO,
-        )
-        .await;
+        let (addr, accepts, server) =
+            spawn_h2_test_origin(Duration::from_secs(3), Duration::ZERO).await;
         let client = AsyncClient::builder()
             .http_version(HttpVersionPreference::Http2PriorKnowledge)
             .connect_timeout(Duration::from_millis(500))
@@ -1588,8 +1586,8 @@ mod network_tests {
         connect_timeout: Option<Duration>,
         total_timeout: Option<Duration>,
     ) -> AsyncClient {
-        let mut builder = AsyncClient::builder()
-            .http_version(HttpVersionPreference::Http2PriorKnowledge);
+        let mut builder =
+            AsyncClient::builder().http_version(HttpVersionPreference::Http2PriorKnowledge);
         if let Some(timeout) = connect_timeout {
             builder = builder.connect_timeout(timeout);
         }
@@ -1604,12 +1602,8 @@ mod network_tests {
     async fn r5_1_h2_server_settings_are_required_for_readiness() {
         // A complete SETTINGS frame arriving after 400ms: a 150ms
         // connect_timeout must fire instead of accepting partial readiness.
-        let (addr, server) = spawn_scripted_h2_origin(
-            Duration::from_millis(400),
-            false,
-            Duration::ZERO,
-        )
-        .await;
+        let (addr, server) =
+            spawn_scripted_h2_origin(Duration::from_millis(400), false, Duration::ZERO).await;
         let client = h2_prior_client(Some(Duration::from_millis(150)), None);
         let started = Instant::now();
         let err = client
@@ -1628,13 +1622,12 @@ mod network_tests {
 
         // With a 500ms connect_timeout, the same server succeeds and returns
         // the response written by the scripted origin.
-        let (addr, server) = spawn_scripted_h2_origin(
-            Duration::from_millis(400),
-            false,
-            Duration::ZERO,
-        )
-        .await;
-        let client = h2_prior_client(Some(Duration::from_millis(500)), Some(Duration::from_secs(2)));
+        let (addr, server) =
+            spawn_scripted_h2_origin(Duration::from_millis(400), false, Duration::ZERO).await;
+        let client = h2_prior_client(
+            Some(Duration::from_millis(500)),
+            Some(Duration::from_secs(2)),
+        );
         let started = Instant::now();
         let resp = client
             .get(format!("http://{}/delayed", addr))
@@ -1662,19 +1655,18 @@ mod network_tests {
         .await
         .unwrap_or_else(|_| panic!("server magic prefix hung"));
         let err = result.expect_err("client connection magic is not a valid server preface");
-        assert!(!err.is_timeout(), "expected non-timeout prefix error: {err}");
+        assert!(
+            !err.is_timeout(),
+            "expected non-timeout prefix error: {err}"
+        );
         assert!(started.elapsed() < Duration::from_millis(600));
         server.abort();
 
         // Fragmented SETTINGS (one byte every 30ms): readiness only after the
         // full 9-byte frame, so a 150ms connect_timeout fires, while 600ms
         // allows the exchange to complete.
-        let (addr, server) = spawn_scripted_h2_origin(
-            Duration::ZERO,
-            false,
-            Duration::from_millis(30),
-        )
-        .await;
+        let (addr, server) =
+            spawn_scripted_h2_origin(Duration::ZERO, false, Duration::from_millis(30)).await;
         let client = h2_prior_client(Some(Duration::from_millis(150)), None);
         let started = Instant::now();
         let err = client
@@ -1691,13 +1683,12 @@ mod network_tests {
         assert_eq!(timeout.duration(), Some(Duration::from_millis(150)));
         server.abort();
 
-        let (addr, server) = spawn_scripted_h2_origin(
-            Duration::ZERO,
-            false,
-            Duration::from_millis(30),
-        )
-        .await;
-        let client = h2_prior_client(Some(Duration::from_millis(700)), Some(Duration::from_secs(2)));
+        let (addr, server) =
+            spawn_scripted_h2_origin(Duration::ZERO, false, Duration::from_millis(30)).await;
+        let client = h2_prior_client(
+            Some(Duration::from_millis(700)),
+            Some(Duration::from_secs(2)),
+        );
         let started = Instant::now();
         let resp = client
             .get(format!("http://{}/fragmented", addr))
@@ -1782,11 +1773,20 @@ mod network_tests {
     #[tokio::test]
     async fn r5_1_invalid_h2_server_prefix_fails_fast() {
         let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("http1-garbage", b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()),
+            (
+                "http1-garbage",
+                b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(),
+            ),
             ("headers-before-settings", vec![0, 0, 0, 1, 5, 0, 0, 0, 1]),
             ("settings-ack-first", vec![0, 0, 0, 4, 1, 0, 0, 0, 0]),
-            ("settings-length-not-multiple-of-6", vec![0, 0, 5, 4, 0, 0, 0, 0, 0]),
-            ("settings-length-too-large", vec![0, 0x40, 0x01, 4, 0, 0, 0, 0, 0]),
+            (
+                "settings-length-not-multiple-of-6",
+                vec![0, 0, 5, 4, 0, 0, 0, 0, 0],
+            ),
+            (
+                "settings-length-too-large",
+                vec![0, 0x40, 0x01, 4, 0, 0, 0, 0, 0],
+            ),
         ];
         for (label, payload) in cases {
             let (addr, server) = spawn_invalid_prefix_origin(payload).await;
@@ -1824,7 +1824,8 @@ mod network_tests {
     ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cert = rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
+        let cert =
+            rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(&include_bytes!("fixtures/key.der")[..]),
         );
@@ -1937,9 +1938,7 @@ mod network_tests {
         drop(fut);
     }
 
-    async fn expect_server_closed(
-        closed: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
-    ) {
+    async fn expect_server_closed(closed: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
         tokio::time::timeout(Duration::from_secs(1), closed.recv())
             .await
             .expect("server did not observe socket close after cancellation")
@@ -1998,7 +1997,11 @@ mod network_tests {
                     }
                     if index < stall_connections {
                         if wait_for_headers {
-                            if stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.is_err() {
+                            if stream
+                                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                             if stream.flush().await.is_err() {
@@ -2028,7 +2031,11 @@ mod network_tests {
                     // Subsequent connections answer one normal request: an
                     // empty SETTINGS frame, then :status 200 with body "ok"
                     // once the client's request HEADERS arrive.
-                    if stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.is_err() {
+                    if stream
+                        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     if stream.flush().await.is_err() {
@@ -2059,12 +2066,13 @@ mod network_tests {
     #[tokio::test]
     async fn r6_1_cancelled_send_closes_h2_connections_without_pool_residue() {
         // Cancel while waiting for the initial SETTINGS frame (readiness).
-        let (addr, mut ready, mut closed, accepts, server) =
-            spawn_h2_wait_origin(3, false).await;
+        let (addr, mut ready, mut closed, accepts, server) = spawn_h2_wait_origin(3, false).await;
         let client = h2_prior_client(Some(Duration::from_secs(2)), None);
         for i in 0..3 {
             expect_cancel_pending(
-                client.get(format!("http://{}/cancel-ready-{i}", addr)).send(),
+                client
+                    .get(format!("http://{}/cancel-ready-{i}", addr))
+                    .send(),
                 &mut ready,
             )
             .await;
@@ -2094,8 +2102,7 @@ mod network_tests {
 
         // Cancel while waiting for response headers after the connection was
         // established (complete server SETTINGS, client HEADERS sent).
-        let (addr, mut ready, mut closed, accepts, server) =
-            spawn_h2_wait_origin(1, true).await;
+        let (addr, mut ready, mut closed, accepts, server) = spawn_h2_wait_origin(1, true).await;
         let client = h2_prior_client(Some(Duration::from_secs(2)), None);
         expect_cancel_pending(
             client.get(format!("http://{}/cancel-headers", addr)).send(),
@@ -2126,7 +2133,8 @@ mod network_tests {
         tokio::sync::mpsc::UnboundedReceiver<()>,
         JoinHandle<()>,
     ) {
-        let cert = rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
+        let cert =
+            rustls::pki_types::CertificateDer::from(&include_bytes!("fixtures/cert.der")[..]);
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(&include_bytes!("fixtures/key.der")[..]),
         );
@@ -2338,17 +2346,25 @@ mod decompress_tests {
 
     #[tokio::test]
     async fn h2_deflate_decodes_zlib_wrapper() {
-        let resp = run_decompress(StatusCode::OK, encoded_response(StatusCode::OK, "deflate", ZLIB_BYTES).1, Some(ZLIB_BYTES))
-            .await
-            .unwrap();
+        let resp = run_decompress(
+            StatusCode::OK,
+            encoded_response(StatusCode::OK, "deflate", ZLIB_BYTES).1,
+            Some(ZLIB_BYTES),
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.bytes().await.unwrap(), DEFLATE_PAYLOAD);
     }
 
     #[tokio::test]
     async fn h2_deflate_still_decodes_raw_deflate() {
-        let resp = run_decompress(StatusCode::OK, encoded_response(StatusCode::OK, "deflate", RAW_DEFLATE_BYTES).1, Some(RAW_DEFLATE_BYTES))
-            .await
-            .unwrap();
+        let resp = run_decompress(
+            StatusCode::OK,
+            encoded_response(StatusCode::OK, "deflate", RAW_DEFLATE_BYTES).1,
+            Some(RAW_DEFLATE_BYTES),
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.bytes().await.unwrap(), DEFLATE_PAYLOAD);
     }
 
@@ -2357,9 +2373,23 @@ mod decompress_tests {
         for status in [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED] {
             let (status, headers, body) = encoded_response(status, "gzip", &[]);
             let resp = run_decompress(status, headers, body).await.unwrap();
+            if status == StatusCode::NOT_MODIFIED {
+                // 304 headers carry cached representation metadata.
+                assert_eq!(
+                    resp.headers()
+                        .get("content-encoding")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("gzip")
+                );
+                assert!(resp.headers().contains_key("content-length"));
+            } else {
+                assert!(!resp.headers().contains_key("content-encoding"));
+                assert!(!resp.headers().contains_key("content-length"));
+            }
             assert_eq!(resp.bytes().await.unwrap(), Bytes::new());
         }
-        // HEAD response with Content-Encoding: gzip and no body.
+        // HEAD response with Content-Encoding: gzip and no body: headers
+        // describe the GET representation and must be preserved.
         let (status, headers, body) = encoded_response(StatusCode::OK, "gzip", &[]);
         let _ = body;
         let headers = Arc::new(headers);
@@ -2378,6 +2408,13 @@ mod decompress_tests {
         let stack = Stack::new(vec![Arc::new(Decompress)], Arc::new(handler));
         let req = Request::new(Method::HEAD, Uri::from_static("http://test.invalid/"));
         let resp = stack.execute(req, Options::default()).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert!(resp.headers().contains_key("content-length"));
         assert_eq!(resp.bytes().await.unwrap(), Bytes::new());
     }
 
@@ -2414,18 +2451,15 @@ mod cookie_tests {
     use std::sync::Arc;
 
     use url::Url;
-    use vidalia::middleware::MemoryCookieStore;
     use vidalia::middleware::CookieStore;
+    use vidalia::middleware::MemoryCookieStore;
 
     #[test]
     fn m7_secure_cookie_from_http_is_ignored_without_overwriting() {
         let store = MemoryCookieStore::new();
         let http_url = Url::parse("http://example.test/path").unwrap();
         store.store_cookies(&http_url, &["sid=original; Path=/".to_string()]);
-        store.store_cookies(
-            &http_url,
-            &["sid=injected; Path=/; Secure".to_string()],
-        );
+        store.store_cookies(&http_url, &["sid=injected; Path=/; Secure".to_string()]);
         assert_eq!(store.cookies_for_url(&http_url), vec!["sid=original"]);
         assert_eq!(store.len(), 1);
 
@@ -2530,7 +2564,9 @@ mod blocking_tests {
         )));
         assert!(nested.is_timeout());
         assert!(nested.is::<TimeoutError>());
-        let found = nested.downcast_ref::<TimeoutError>().expect("nested timeout");
+        let found = nested
+            .downcast_ref::<TimeoutError>()
+            .expect("nested timeout");
         assert_eq!(found.phase(), TimeoutPhase::Body);
         assert!(!nested.is_connect());
     }
@@ -2542,7 +2578,10 @@ mod blocking_tests {
                 TimeoutPhase::Body,
                 Some(Duration::from_millis(11)),
             ));
-            let body = Body::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"part")), Err(err)]));
+            let body = Body::from_stream(stream::iter(vec![
+                Ok(Bytes::from_static(b"part")),
+                Err(err),
+            ]));
             let mut resp = CoreResponse::new(StatusCode::OK, body);
             resp.headers_mut().insert(
                 http::header::CONTENT_LENGTH,
@@ -2576,7 +2615,6 @@ mod blocking_tests {
 
     #[test]
     fn r10_cached_failure_preserves_source_and_failed_body_is_replayed() {
-
         #[derive(Debug)]
         struct RootCause;
         impl std::fmt::Display for RootCause {
@@ -2589,8 +2627,7 @@ mod blocking_tests {
         fn failing_client() -> Client {
             let handler = handler_fn(|_req, _opts| async {
                 let err = CoreError::Other(Box::new(RootCause));
-                let body =
-                    Body::from_stream(stream::once(async move { Err(err) }));
+                let body = Body::from_stream(stream::once(async move { Err(err) }));
                 Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
             });
             blocking_client_with(handler)
@@ -2600,7 +2637,9 @@ mod blocking_tests {
         let resp = client.get("/broken").send().expect("response");
         let first = resp.bytes().expect_err("first read fails");
         assert_eq!(
-            std::error::Error::source(&first).map(|s| s.to_string()).as_deref(),
+            std::error::Error::source(&first)
+                .map(|s| s.to_string())
+                .as_deref(),
             Some("root-cause"),
             "first failure lost source: {first}"
         );
@@ -2608,11 +2647,16 @@ mod blocking_tests {
         assert!(first.downcast_ref::<RootCause>().is_some());
         let second = resp.bytes().expect_err("second read fails");
         assert_eq!(
-            std::error::Error::source(&second).map(|s| s.to_string()).as_deref(),
+            std::error::Error::source(&second)
+                .map(|s| s.to_string())
+                .as_deref(),
             Some("root-cause"),
             "cached failure lost source: {second}"
         );
-        assert!(second.is::<RootCause>(), "cached failure lost typed source: {second}");
+        assert!(
+            second.is::<RootCause>(),
+            "cached failure lost typed source: {second}"
+        );
         assert!(
             second.downcast_ref::<RootCause>().is_some(),
             "cached failure downcast_ref::<RootCause> failed: {second}"
@@ -2697,7 +2741,10 @@ mod blocking_tests {
             let second = resp.bytes().expect_err("second read fails");
             for (label, err) in [("first", &first), ("cached", &second)] {
                 assert!(err.is_timeout(), "{label} not timeout: {err}");
-                assert!(err.is::<TimeoutError>(), "{label} lost TimeoutError type: {err}");
+                assert!(
+                    err.is::<TimeoutError>(),
+                    "{label} lost TimeoutError type: {err}"
+                );
                 let timeout = err
                     .downcast_ref::<TimeoutError>()
                     .unwrap_or_else(|| panic!("{label} TimeoutError downcast failed: {err}"));
@@ -2808,7 +2855,14 @@ mod blocking_tests {
 
             // Cached failure replayed through into_body: standard source chain.
             let body_err = rt
-                .block_on(client.get(path).send().expect("response").into_body().collect())
+                .block_on(
+                    client
+                        .get(path)
+                        .send()
+                        .expect("response")
+                        .into_body()
+                        .collect(),
+                )
                 .expect_err("cached into_body error");
             let std_body: &(dyn StdError + 'static) = &body_err;
             match path {
@@ -2945,7 +2999,10 @@ mod blocking_tests {
                 };
                 if path != "/wrapper" {
                     assert_eq!(
-                        texts.iter().filter(|text| text.as_str() == expected).count(),
+                        texts
+                            .iter()
+                            .filter(|text| text.as_str() == expected)
+                            .count(),
                         1,
                         "{label}/{path}: unexpected root-cause count in {texts:?}"
                     );
@@ -2965,9 +3022,10 @@ mod blocking_tests {
                 http::Method::GET,
                 http::Uri::from_static("http://test.invalid/tea"),
             );
-            let body = Body::from_stream(stream::once(async move {
-                Err(CoreError::HttpStatus(status))
-            }));
+            let body =
+                Body::from_stream(stream::once(
+                    async move { Err(CoreError::HttpStatus(status)) },
+                ));
             Ok::<_, CoreError>(CoreResponse::new(StatusCode::OK, body))
         });
         let client = blocking_client_with(handler);
@@ -3052,18 +3110,14 @@ mod blocking_tests {
                 assert_ne!(pair[0], pair[1], "{label}: duplicate adjacent source node");
             }
             let inner = err.source().unwrap();
-            assert!(inner.source().is_none(), "{label}: typed inner gained source");
+            assert!(
+                inner.source().is_none(),
+                "{label}: typed inner gained source"
+            );
         }
 
         for path in [
-            "builder",
-            "invalid",
-            "connect",
-            "timeout",
-            "tls",
-            "proxy",
-            "decode",
-            "body",
+            "builder", "invalid", "connect", "timeout", "tls", "proxy", "decode", "body",
             "redirect",
         ] {
             let client = client_for_path();
@@ -3083,7 +3137,10 @@ mod blocking_tests {
                     "decode" => assert!(err.is::<DecodeError>(), "{label}: {err}"),
                     "body" => assert!(err.is::<BodyError>(), "{label}: {err}"),
                     "redirect" => {
-                        assert!(err.is::<TooManyRedirects>() || err.is::<BodyError>(), "{label}: {err}")
+                        assert!(
+                            err.is::<TooManyRedirects>() || err.is::<BodyError>(),
+                            "{label}: {err}"
+                        )
                     }
                     _ => unreachable!(),
                 }
@@ -3111,18 +3168,23 @@ mod retry_tests {
 
     #[tokio::test]
     async fn l2_retry_count_zero_for_unreplayable_body_early_return() {
-        let handler = handler_fn(|_req, _opts| async {
-            Ok(Response::new(StatusCode::OK, "once"))
-        });
+        let handler = handler_fn(|_req, _opts| async { Ok(Response::new(StatusCode::OK, "once")) });
         let stack = Stack::new(vec![Arc::new(Retry)], Arc::new(handler));
         let req = Request::new(Method::POST, Uri::from_static("http://test.invalid/upload"));
         let mut req = req;
         *req.body_mut() = Body::from_stream(futures_util::stream::iter(vec![Ok(
             Bytes::from_static(b"stream"),
         )]));
-        let opts = Options::default().retry(RetryPolicy::exponential(3).base_delay(Duration::ZERO).jitter(false));
+        let opts = Options::default().retry(
+            RetryPolicy::exponential(3)
+                .base_delay(Duration::ZERO)
+                .jitter(false),
+        );
         let resp = stack.execute(req, opts).await.unwrap();
-        let count = resp.extensions().get::<RetryCount>().expect("RetryCount inserted");
+        let count = resp
+            .extensions()
+            .get::<RetryCount>()
+            .expect("RetryCount inserted");
         assert_eq!(count.count(), 0);
     }
 
@@ -3150,9 +3212,7 @@ mod retry_tests {
             };
             let _ = second.read(&mut tmp).await;
             let _ = second
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
         });
 

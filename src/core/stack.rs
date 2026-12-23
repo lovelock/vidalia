@@ -24,6 +24,15 @@ pub trait Middleware: Send + Sync + 'static {
     /// Process a request and optionally call `next.run(req, opts)` zero, one,
     /// or multiple times.
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response>;
+
+    /// Whether this layer is a pure pass-through for `opts` and can be
+    /// skipped entirely.
+    ///
+    /// Built-in layers override this when their early return is a plain
+    /// `next.run(req, opts)`; users normally leave the default.
+    fn is_noop(&self, _opts: &Options) -> bool {
+        false
+    }
 }
 
 struct Chain {
@@ -44,15 +53,19 @@ pub struct Next {
 impl Next {
     /// Invoke the next layer, or the terminal handler if none remain.
     pub async fn run(&self, req: Request, opts: Options) -> Result<Response> {
-        if let Some(layer) = self.chain.layers.get(self.index) {
+        let mut index = self.index;
+        while let Some(layer) = self.chain.layers.get(index) {
+            if layer.is_noop(&opts) {
+                index += 1;
+                continue;
+            }
             let next = Next {
                 chain: Arc::clone(&self.chain),
-                index: self.index + 1,
+                index: index + 1,
             };
-            layer.handle(req, opts, next).await
-        } else {
-            self.chain.handler.handle(req, opts).await
+            return layer.handle(req, opts, next).await;
         }
+        self.chain.handler.handle(req, opts).await
     }
 }
 
@@ -60,10 +73,7 @@ impl fmt::Debug for Next {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Next")
             .field("index", &self.index)
-            .field(
-                "remaining_layers",
-                &self.chain.layers.len().saturating_sub(self.index),
-            )
+            .field("total_layers", &self.chain.layers.len())
             .finish()
     }
 }

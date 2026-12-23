@@ -23,23 +23,21 @@ pub mod decompress;
 pub mod history;
 
 pub use crate::core::body::{Body, BoxBody, BoxStream};
-pub use crate::core::request::Request;
-pub use crate::core::response::Response;
-pub use crate::core::stack::{handler_fn, middleware_fn, Handler, Middleware, Next, Stack};
-pub use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
+pub use crate::core::error::{
+    BodyError, BoxError, BuilderError, ConnectError, DecodeError, Error, HttpStatusError,
+    InvalidRequest, ProxyError, RedirectErrorReason, Result, TimeoutError, TimeoutPhase, TlsError,
+    TooManyRedirects,
 };
 pub use crate::core::options::{
     is_idempotent_method, Direction, IntoStatusCode, Progress, ProgressDirection, RedirectPolicy,
     RetryPolicy,
 };
+pub use crate::core::request::Request;
+pub use crate::core::response::Response;
+pub use crate::core::stack::{handler_fn, middleware_fn, Handler, Middleware, Next, Stack};
 pub use async_trait::async_trait;
+pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
 pub use http_errors::HttpErrors;
-pub use crate::core::error::{
-    BoxError, BodyError, BuilderError, ConnectError, DecodeError, Error, HttpStatusError,
-    InvalidRequest, ProxyError, RedirectErrorReason, Result, TimeoutError, TimeoutPhase, TlsError,
-    TooManyRedirects,
-};
 
 #[cfg(feature = "retry")]
 pub use retry::{Retry, RetryCount};

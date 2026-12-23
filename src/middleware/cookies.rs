@@ -67,7 +67,10 @@ impl StoredCookie {
 
 fn domain_matches(host: &str, domain: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let domain = domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if domain.is_empty() {
         return false;
     }
@@ -84,8 +87,7 @@ fn path_matches(request_path: &str, cookie_path: &str) -> bool {
     if !request_path.starts_with(cookie_path) {
         return false;
     }
-    cookie_path.ends_with('/')
-        || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+    cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
 }
 
 fn default_path(url: &Url) -> String {
@@ -117,7 +119,10 @@ impl MemoryCookieStore {
 
     /// Remove all stored cookies.
     pub fn clear(&self) {
-        self.cookies.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cookies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Number of stored cookies, including not-yet-purged expired entries.
@@ -273,7 +278,11 @@ impl CookieStore for MemoryCookieStore {
             return Vec::new();
         };
         let host = host.to_ascii_lowercase();
-        let path = if url.path().is_empty() { "/" } else { url.path() };
+        let path = if url.path().is_empty() {
+            "/"
+        } else {
+            url.path()
+        };
         let is_https = url.scheme().eq_ignore_ascii_case("https");
         let now = SystemTime::now();
 
@@ -318,6 +327,10 @@ fn header_names(value: &str) -> Vec<&str> {
 
 #[async_trait]
 impl Middleware for Cookies {
+    fn is_noop(&self, opts: &Options) -> bool {
+        opts.cookie_store.is_none()
+    }
+
     async fn handle(&self, req: CoreRequest, opts: Options, next: Next) -> Result<Response> {
         let Some(store) = opts.cookie_store.clone() else {
             return next.run(req, opts).await;
@@ -354,7 +367,9 @@ impl Middleware for Cookies {
                     })
                     .collect();
                 if !extras.is_empty() {
-                    if let Ok(value) = HeaderValue::from_str(&format!("{}; {}", existing, extras.join("; "))) {
+                    if let Ok(value) =
+                        HeaderValue::from_str(&format!("{}; {}", existing, extras.join("; ")))
+                    {
                         req.headers_mut().insert(COOKIE, value);
                     }
                 }

@@ -155,11 +155,7 @@ pub struct AsyncRequestBuilder {
 
 impl AsyncRequestBuilder {
     /// Append a header (validated immediately).
-    pub fn header(
-        mut self,
-        name: impl AsRef<str>,
-        value: impl AsRef<str>,
-    ) -> Result<Self> {
+    pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Result<Self> {
         self.spec = self.spec.header(name, value)?;
         Ok(self)
     }

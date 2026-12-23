@@ -60,11 +60,10 @@ impl BuilderConfig {
             + Send
             + Sync
             + 'static,
-        Fut: std::future::Future<Output = Result<crate::core::response::Response>>
-            + Send
-            + 'static,
+        Fut: std::future::Future<Output = Result<crate::core::response::Response>> + Send + 'static,
     {
-        self.layers.push(Arc::new(crate::core::stack::middleware_fn(f)));
+        self.layers
+            .push(Arc::new(crate::core::stack::middleware_fn(f)));
         self
     }
 
@@ -131,12 +130,12 @@ impl<M> Builder<M> {
         V: TryInto<http::HeaderValue>,
         V::Error: std::fmt::Display,
     {
-        let name = name.try_into().map_err(|e| {
-            Error::Builder(BuilderError::new(format!("invalid header name: {e}")))
-        })?;
-        let value = value.try_into().map_err(|e| {
-            Error::Builder(BuilderError::new(format!("invalid header value: {e}")))
-        })?;
+        let name = name
+            .try_into()
+            .map_err(|e| Error::Builder(BuilderError::new(format!("invalid header name: {e}"))))?;
+        let value = value
+            .try_into()
+            .map_err(|e| Error::Builder(BuilderError::new(format!("invalid header value: {e}"))))?;
         self.config.default_headers.insert(name, value);
         Ok(self)
     }
@@ -247,17 +246,11 @@ impl<M> Builder<M> {
     /// Push a closure middleware layer.
     pub fn push_fn<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(
-                crate::core::request::Request,
-                Options,
-                crate::core::stack::Next,
-            ) -> Fut
+        F: Fn(crate::core::request::Request, Options, crate::core::stack::Next) -> Fut
             + Send
             + Sync
             + 'static,
-        Fut: std::future::Future<Output = Result<crate::core::response::Response>>
-            + Send
-            + 'static,
+        Fut: std::future::Future<Output = Result<crate::core::response::Response>> + Send + 'static,
     {
         self.config = self.config.push_fn(f);
         self

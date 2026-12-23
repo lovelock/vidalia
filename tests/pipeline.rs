@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{header, HeaderValue, Method, StatusCode};
 use futures_util::future::BoxFuture;
+use http::{header, HeaderValue, Method, StatusCode};
 use vidalia::core::Response;
 use vidalia::middleware::{async_trait, Handler, Next, Request};
 use vidalia::{AsyncClient, Body, Client, Options, RedirectPolicy, Sink};
@@ -23,9 +23,7 @@ struct RecordedRequest {
 
 #[derive(Clone)]
 struct MockHandler {
-    responder: Arc<
-        dyn Fn(Request, Options) -> BoxFuture<'static, HandlerResult> + Send + Sync,
-    >,
+    responder: Arc<dyn Fn(Request, Options) -> BoxFuture<'static, HandlerResult> + Send + Sync>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
@@ -77,7 +75,13 @@ impl MockHandler {
             let headers = headers.clone();
             let extensions = extensions.clone();
             async move {
-                Ok(Response::from_parts(status, headers, Body::Bytes(body), extensions, version))
+                Ok(Response::from_parts(
+                    status,
+                    headers,
+                    Body::Bytes(body),
+                    extensions,
+                    version,
+                ))
             }
         })
     }
@@ -151,7 +155,10 @@ fn blocking_get_resolves_uri_merges_headers_and_query() {
         req.uri.to_string(),
         "https://example.test/api/users?existing=1&page=2&q=a+b"
     );
-    assert_eq!(req.headers.get("x-default"), Some(&HeaderValue::from_static("one")));
+    assert_eq!(
+        req.headers.get("x-default"),
+        Some(&HeaderValue::from_static("one"))
+    );
     assert_eq!(
         req.headers.get("x-request"),
         Some(&HeaderValue::from_static("yes"))
@@ -225,7 +232,10 @@ fn http_errors_default_on_and_opt_out() {
         .send()
         .expect_err("default http_errors turns 404 into an error");
     assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
-    assert_eq!(err.response().expect("response retained").status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        err.response().expect("response retained").status(),
+        StatusCode::NOT_FOUND
+    );
 
     let response = client
         .get("/missing")
@@ -277,20 +287,11 @@ fn middleware_onion_order_short_circuit_and_extensions() {
         .build()
         .expect("client");
 
-    let resp = client
-        .get("/ok")
-        .extension(7_u32)
-        .send()
-        .expect("response");
+    let resp = client.get("/ok").extension(7_u32).send().expect("response");
     assert_eq!(resp.extensions().get::<u32>().copied(), Some(99));
     assert_eq!(
         *events.lock().unwrap(),
-        vec![
-            "inner-before",
-            "outer-before",
-            "outer-after",
-            "inner-after"
-        ]
+        vec!["inner-before", "outer-before", "outer-after", "inner-after"]
     );
 
     // A middleware can short-circuit the onion without invoking the handler.
@@ -485,7 +486,10 @@ fn history_records_requests_when_pushed() {
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].method(), &Method::POST);
     assert_eq!(snapshots[0].uri().path(), "/one");
-    assert_eq!(snapshots[0].body().map(|b| b.as_ref()), Some(b"abc".as_slice()));
+    assert_eq!(
+        snapshots[0].body().map(|b| b.as_ref()),
+        Some(b"abc".as_slice())
+    );
 }
 
 #[tokio::test]

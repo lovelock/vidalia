@@ -192,6 +192,10 @@ async fn drain_redirect_body(body: crate::core::body::Body) {
 
 #[async_trait]
 impl Middleware for Redirect {
+    fn is_noop(&self, opts: &Options) -> bool {
+        !opts.redirect.is_following()
+    }
+
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response> {
         if !opts.redirect.is_following() {
             return next.run(req, opts).await;

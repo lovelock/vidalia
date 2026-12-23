@@ -141,9 +141,8 @@ impl Response {
     /// Consume the response and decode its body as UTF-8 text.
     pub async fn text(self) -> Result<String> {
         let bytes = self.bytes().await?;
-        String::from_utf8(bytes.to_vec()).map_err(|e| {
-            DecodeError::with_source("response body is not valid UTF-8", e).into()
-        })
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| DecodeError::with_source("response body is not valid UTF-8", e).into())
     }
 
     /// Consume the response and deserialize its JSON body.

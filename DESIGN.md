@@ -1,7 +1,7 @@
-# 洋葱中间件优先的 Rust HTTP 客户端 — 设计文档
+# vidalia — 洋葱中间件优先的 Rust HTTP 客户端（设计文档）
 
-> 状态：设计草稿 v0.1
-> 包名：暂定 `http-client`（导入名 `http_client`，确定正式名后可统一替换）
+> 状态：v0.1.0 已实现，本文档随当前代码更新
+> 包名：`vidalia`
 
 ## 1. 目标与原则
 
@@ -54,15 +54,16 @@
 说明：
 
 - **业务中间件默认位于 retry/redirect/cookies 之内、decompress 之外**。这样认证头、签名、时间戳会在每次重试、每次重定向跳转时重新计算；响应 body 到达业务层时已经过解压（以流包装形式，不提前读全量）；cookies 从内层拿到 `Set-Cookie` 后再决定是否跳转。
-- `Accept-Encoding` 在请求进入中间件栈之前由客户端根据 `Options.decompress` 补上（用户已显式设置则不覆盖），而不是由 decompress 中间件在请求路径上加。这样签名中间件能看到并签名最终会发送的完整请求头。
+- `Accept-Encoding` 在请求进入中间件栈之前由客户端根据 `Options.decompress` 与编译期启用的 codec 补上（用户已显式设置则不覆盖；头值用 `OnceLock` 缓存），而不是由 decompress 中间件在请求路径上加。这样签名中间件能看到并签名最终会发送的完整请求头。
 - 需要完全自定义层序时，用 `.without_default_middleware()` 关掉默认栈，再用公开的内置中间件构造函数和自己写的中间件按任意顺序 `.push()`，最后仍由 builder 接上 handler。
 - 传输相关选项（`on_stats`、`progress`、`sink`、超时）不是中间件层：
   - `on_stats`、`progress`、超时由 handler/body 包装执行；
   - `sink` 在门面层处理：中间件栈返回成功后，若设置了 sink，将（已解压、已过业务响应的）响应体流完整写入目标，再把 body 置空返回。因此 `send` 返回时下载已完成。
+- 内置层在对应 Options 无操作可做时 `Middleware::is_noop(&opts)` 返回 true，`Next::run` 在装箱前直接跳过它们；这不会改变层序或用户中间件每次重试/重定向重新经过的语义。
 
 ## 3. 核心类型与 trait
 
-全部位于核心模块，中间件作者通过 `use http_client::middleware::*;` 引入；同步门面重导出同名的同步包装类型。
+全部位于核心模块，中间件作者通过 `use vidalia::middleware::*;` 引入；同步门面重导出同名的同步包装类型。
 
 ### 3.1 Request / Response / Body
 
@@ -205,6 +206,9 @@ pub trait Handler: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait Middleware: Send + Sync + 'static {
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response>;
+
+    /// 当前 Options 下是纯透传时返回 true；Next::run 会跳过该层（不调用 handle，也不装箱 future）。
+    fn is_noop(&self, _opts: &Options) -> bool { false }
 }
 
 #[derive(Clone)]
@@ -219,7 +223,7 @@ impl Next {
 要点：
 
 - `Next` 内部是 `Arc`，因此 `'static`、`Clone`、`Send + Sync`。它可以被放进 `async move` 块，不需要生命周期标注；`&self` 调用即可，也可以在同一层里并发调用多次（例如对冲请求的后续扩展）。
-- 用 `async-trait` 提供的 `#[async_trait]`，并在 crate 内重导出宏（`http_client::async_trait`），避免用户自己对齐宏版本。代价是每层每请求一次 `BoxFuture` 分配和动态派发，相对网络 IO 可忽略；层对象只在 build 时装箱一次。
+- 用 `async-trait` 提供的 `#[async_trait]`，并在 crate 内重导出宏（`vidalia::async_trait`），避免用户自己对齐宏版本。代价是每个活跃层每请求一次 `BoxFuture` 分配和动态派发，相对网络 IO 可忽略；被 `is_noop` 跳过的内置空操作层不产生这项开销，层对象只在 build 时装箱一次。
 - 层与层之间没有共享可变请求：每层拿到拥有的 `Request`，要改就原地改，要往下传就 move 给 `next.run`。
 - 闭包 helper：
 
@@ -266,7 +270,7 @@ impl Error {
 
 `HttpStatusError` 保留完整 `Response`（包括错误响应体），用户可读取业务错误 JSON，而不是只能看到状态码。它同时保存 method、uri 快照，弥补请求已被消费/移动的上下文。
 
-同步侧错误：`http_client::Error` 是同步门面错误类型，提供同样的断言和访问方法；其中 `HttpStatus` 携带的是同步 `Response`（`err.response()?.text()?` 可直接读取错误体）。内部由核心错误映射而来。
+同步侧错误：`vidalia::Error` 是同步门面错误类型，提供同样的断言和访问方法；其中 `HttpStatus` 携带的是同步 `Response`（`err.response()?.text()?` 可直接读取错误体）。内部由核心错误映射而来。
 
 ### 3.5 扩展数据（Extensions）
 
@@ -282,7 +286,7 @@ impl Error {
 
 ```rust
 use std::time::Duration;
-use http_client::{Client, RetryPolicy, middleware_fn};
+use vidalia::{Client, RetryPolicy, middleware_fn};
 
 let client = Client::builder()
     .base_uri("https://api.example.com/")?
@@ -357,11 +361,11 @@ let text = resp.text().await?;
 
 ### 5.1 默认栈与组装
 
-`ClientBuilder::new()` 的默认配置：`http_errors = true`、`redirect = RedirectPolicy::limited(5)`、`decompress = true`（若 feature 开启）、其余按 `Options` 默认值（`retry = None`、无 cookie store）。默认栈总是包含内置中间件层（无对应配置时是透明直通），外层到内层顺序：
+`ClientBuilder::new()` 的默认配置：`http_errors = true`、`redirect = RedirectPolicy::limited(5)`、`decompress = true`（若 feature 开启）、其余按 `Options` 默认值（`retry = None`、无 cookie store）。默认栈包含内置中间件层；无对应配置时这些层是透明直通，并通过 `is_noop` 在 `Next::run` 中装箱前跳过。外层到内层顺序：
 
 `http_errors → retry → redirect → cookies → [用户 .push 层，按 push 顺序] → decompress → handler`
 
-- `.push(mw)` / `.push_fn(f)`：加入业务中间件组，先 push 的在外层。`client.with_middleware(mw)` / `client.with_middleware_fn(f)` 从已有客户端派生新客户端并插入同样的业务层，共享连接池、runtime 和中间件 `Arc`，开销很小。
+- `.push(mw)` / `.push_fn(f)`：加入业务中间件组，先 push 的在外层。内置层的 `is_noop` 与 `handle` 早退条件一致：`HttpErrors`（`!http_errors`）、`Retry`（`retry.is_none()`）、`Redirect`（不跟随）、`Cookies`（`cookie_store.is_none()`）、`Decompress`（`!decompress`）。`client.with_middleware(mw)` / `client.with_middleware_fn(f)` 从已有客户端派生新客户端并插入同样的业务层，共享连接池、runtime 和中间件 `Arc`，开销很小。
 - `.without_default_middleware()`：不装配内置中间件，用户自行按任意顺序 push 公开的内置中间件（`HttpErrors`、`Retry`、`Redirect`、`Cookies`、`Decompress` 均有公开构造函数）和自定义层；handler 仍由 builder 接在最内层。
 - `.handler(impl Handler)`：替换最内层传输。`MockHandler` 和自定义传输走这个入口；启用 mock feature 后无需 hyper 也可运行完整管道。
 
@@ -375,7 +379,7 @@ let text = resp.text().await?;
 | `Retry` | `retry: Option<RetryPolicy>` | 按策略决定是否重试：默认只重试幂等方法（GET/HEAD/PUT/DELETE/OPTIONS/TRACE），重试条件默认含连接错误、超时、429、500、502、503、504。每次尝试前 `try_clone` 请求（body 必须可重放）并重新走内层；指数退避加抖动，支持 `Retry-After` 头与 `max_delay`；成功后向响应扩展写入 `RetryCount`。body 不可重放时停止重试并返回最后一次的错误/响应。 |
 | `Redirect` | `redirect` | 301/302/303/307/308 跟随最多 N 跳；按 RFC 3986 解析相对 Location；跨 origin 时移除 `Authorization`、`Cookie`、`Proxy-Authorization`；301/302 的 POST 和 303 转 GET 并丢弃 body；307/308 保持方法与 body，需要请求可重放（流式 body 无法重放时返回明确的 `Error`）；上限超出返回 `Error::Redirect`；响应扩展写入重定向历史/最终 URL。无 Location 时原样返回 3xx。 |
 | `Cookies` | `cookie_store` | 请求路径从 store 取匹配 URL 的 cookie 加入 `Cookie` 头（用户已设置的不覆盖，按需合并）；响应路径解析 `Set-Cookie` 写回 store（在 redirect 决定跳转之前完成）。`CookieStore` 是公开 trait，默认内存实现满足 domain/path/secure/expires 基础规则，可自行实现持久化 store 并通过 `.cookie_store(Arc<dyn CookieStore>)` 共享。 |
-| `Decompress` | `decompress` | 仅响应路径：根据 `Content-Encoding`（gzip / x-gzip / deflate / br / zstd，支持多重编码逆序解码）把响应 body 包装成流式解码流，不整包缓冲；移除/更新 `content-encoding` 与 `content-length`。解码失败在读取流时以 `Error::Decode`/`Error::Body` 暴露。请求路径不修改头（`Accept-Encoding` 由客户端发请求前按 `decompress` 补充）。 |
+| `Decompress` | `decompress` | 仅响应路径：无 `Content-Encoding` 时直接放行；否则根据 `Content-Encoding`（gzip / x-gzip / deflate / br / zstd，支持多重编码逆序解码）处理。HEAD 与 304 不包装 body，保留描述所选表示的 `content-encoding` 与 `content-length`；204/1xx、`content-length: 0` 或其他已知空 body 响应跳过解码并移除这两个头；其余响应把 body 包装成流式解码流（不整包缓冲）并移除这两个头。解码失败在读取流时以 `Error::Decode`/`Error::Body` 暴露。请求路径不修改头（`Accept-Encoding` 由客户端发请求前按 `decompress` 补充）。 |
 | `History`（feature） | 无（独立工具） | 可选公开工具中间件，记录每次经过它的请求快照（method/uri/headers，可选 body 缓冲）；用户通过 `.push(history.clone())` 主动挂载，读取 `Arc<Mutex<Vec<RequestSnapshot>>>`。不在默认栈内。 |
 
 `RetryPolicy` 与 `RedirectPolicy` 是独立配置类型，支持 builder 式构造：
@@ -401,8 +405,8 @@ RedirectPolicy::limited(5)         // 默认
 有状态认证（结构体）：
 
 ```rust
-use http_client::async_trait;
-use http_client::middleware::*;
+use vidalia::async_trait;
+use vidalia::middleware::*;
 
 struct Auth {
     token: Arc<dyn Fn() -> String + Send + Sync>,
@@ -497,20 +501,22 @@ let (a, b) = tokio::join!(
 - 每层接收拥有的 `Request` 和 `Options`，原地改 headers/body/extensions，再把所有权 move 给 `next.run`；move 不复制堆上的 headers 缓冲、body 字节、URL 字符串。
 - 响应从 handler 向上同样按值 move、原地修改；没有 PSR-7 式每层新建对象。
 - `Options` 在普通路径上不需要 clone；只有 retry/redirect 需要重放时才 clone（内部 Arc 字段廉价）。
-- 中间件栈用 `Arc<Vec<Arc<dyn Middleware>>>` 共享；派生客户端只克隆引用。
-- 不计入网络 IO 的固定开销：每层每请求一次 `BoxFuture` 装箱 + 动态派发。
+- 中间件栈用 `Arc<Chain>`（`Box<[Arc<dyn Middleware>]>` + handler）共享；派生客户端只克隆引用。
+- 不计入网络 IO 的固定开销：每个活跃层每请求一次 `BoxFuture` 装箱 + 动态派发；无对应配置的内置层由 `is_noop` 在装箱前跳过。
+- 请求构造在 `default_headers` 为空时直接 move 请求自身的 `HeaderMap`，不合并也不深拷贝整表；`Accept-Encoding` 头值在首次构造后由 `OnceLock` 缓存并克隆。
 
 ### 7.2 共享数据与克隆边界
 
 - body 缓冲、配置回调、cookie store、派生客户端：`Bytes` / `Arc` 引用计数。
 - `Request::try_clone`：克隆 method/uri/headers/version/extensions；body 仅 `Bytes`/`Empty` 可用。HeaderMap 的 clone 是有分配的小拷贝，只在重试/重定向时发生。
+- 若配置了 `default_headers`，请求构造会把默认头与请求头合并；此时请求头优先，合并会复制/合并头表，这是显式配置默认头时的必要成本。
 - 扩展值要求 `Clone`：把重数据包进 `Arc<T>`，扩展 clone 就是 Arc 计数。
 - 中间件若在向下传递后仍需要请求信息，必须在 move 之前摘出（通常是小的 method/uri 快照或 `Arc<T>` 业务上下文）；这是编译器强制的，不会出现隐式深拷贝。
 
 ### 7.3 验证手段
 
 - `criterion` 基准：0/1/5/10 层空中间件吞吐与延迟、header 修改层、body 直通（Bytes 与 Stream）、重试 clone 成本、阻塞封装开销。
-- 计数分配器测试（`tests/alloc.rs`）：验证正常路径没有 body 字节复制、没有整请求 header 深拷贝；把分配数固定为回归门禁。
+- 计数分配器测试（`tests/alloc.rs`）：验证正常路径没有 body 字节复制、没有整请求 header 深拷贝，并在关闭全部内置行为时验证 `is_noop` 跳过使整条栈只剩 handler 的 1 次 `BoxFuture` 分配；把分配数固定为回归门禁。
 - 与裸 hyper-util 的基线对比，确认封装开销只来自已知的 BoxFuture 装箱与层逻辑。
 
 ## 8. Feature 与依赖
@@ -554,7 +560,7 @@ history    = []
 
 说明：
 
-- TLS 后端二选一；`full` 只含 `rustls-tls`，需要系统 TLS 时关闭默认特性并选 `native-tls`（或两者同时编译时由客户端配置显式选择，留作后续；一期按二选一实现，同时启用给编译期提示）。
+- 两个 TLS 后端可单独启用，也可同时编译；同时启用时默认选择 `rustls-tls`（构建脚本给出编译期提示），并可用 `.tls_backend(TlsBackend::NativeTls)` 显式选择 `native-tls`。`full` 只含 `rustls-tls`。
 - 同步/异步：`AsyncClient` 始终可用（核心基于 tokio）；`blocking` 只控制同步门面。`blocking` feature 不引入额外运行时依赖，仍复用 Tokio。
 - 核心流式 body、超时、`on_stats`、`progress`、`sink`、`http_errors` 不做 feature 开关（依赖很轻，属于基础语义）。
 - `decompress` 拆出 codec 级开关，方便只保留需要的解压器；`Accept-Encoding` 按已编译的 codec 生成。
@@ -570,9 +576,10 @@ history    = []
 ### 8.3 代码结构（先单 crate，后续可拆 workspace）
 
 ```
-http-client/
+vidalia/
 ├── Cargo.toml
 ├── DESIGN.md
+├── bench-compare/             # 与 reqwest 的等条件 Podman 容器基准及结果
 ├── src/
 │   ├── lib.rs                  # 对外导出：同步门面、异步别名、Error、RetryPolicy 等
 │   ├── core/
@@ -582,7 +589,8 @@ http-client/
 │   │   ├── body.rs             # Body 三态 + http_body 实现
 │   │   ├── options.rs          # Options、HttpVersionPreference、ProxyConfig、TransferStats、Progress、Sink
 │   │   ├── error.rs            # core Error 及辅助类型
-│   │   └── stack.rs            # Handler、Middleware、Next、middleware_fn、栈装配
+│   │   ├── tls.rs              # TLS 配置与后端选择
+│   │   └── stack.rs            # Handler、Middleware、Next（含 is_noop 跳过）、middleware_fn、栈装配
 │   ├── client/
 │   │   ├── mod.rs
 │   │   ├── config.rs           # 同步/异步共享的 builder 配置
@@ -597,10 +605,10 @@ http-client/
 │   │   ├── cookies.rs          # CookieStore + 内存实现
 │   │   ├── decompress.rs
 │   │   └── history.rs
+│   ├── multipart.rs            # Multipart 表单体（feature multipart）
 │   ├── transport/
 │   │   ├── mod.rs
-│   │   ├── hyper_transport.rs  # hyper handler、按配置键缓存 client、超时/进度/统计
-│   │   ├── hyper_pool.rs
+│   │   ├── hyper_transport.rs  # hyper handler、手动连接池、超时/进度/统计
 │   │   └── mock.rs             # MockHandler
 │   └── util/
 │       ├── uri.rs              # base URI / query / 重定向 URL 解析
@@ -610,7 +618,7 @@ http-client/
 └── examples/                   # 同步、异步、自定义中间件、Mock 测试示例
 ```
 
-Rust 模块就是文件/目录；先单 crate + features，模块边界保持清楚，等需要第三方独立发布传输/中间件时再按 `http-client-core`、`http-client-hyper`、`http-client-mock` 拆 workspace。
+Rust 模块就是文件/目录；先单 crate + features，模块边界保持清楚，等需要第三方独立发布传输/中间件时再按 `vidalia-core`、`vidalia-hyper`、`vidalia-mock` 拆 workspace。
 
 ## 9. 测试与基准
 
@@ -647,7 +655,8 @@ Rust 模块就是文件/目录；先单 crate + features，模块边界保持清
 - 不用 tower；核心 API 为 `Middleware` trait + 闭包 helper + `Next` 无生命周期。
 - 内置中间件全部通过公开 trait 实现；默认层序如上；业务层默认在 retry/redirect/cookies 之内、decompress 之外。
 - 每次请求/重试/重定向的配置为 `Options`（Checkable typed bag），业务上下文/元数据走 `Request`/`Response` extensions。
-- 单 crate + features；TLS 后端二选一；`full` 含 rustls-tls。
+- 单 crate + features；`full` 含 rustls-tls；TLS 后端可同时编译并通过 `TlsBackend` 选择。
+- 内置层的无操作判断集中为 `Middleware::is_noop`，`Next::run` 在装箱前跳过；默认无配置或关闭对应行为时不支付该层 `BoxFuture` 开销。
 - 错误带响应：异步核心错误含核心 `Response`，同步错误含同步 `Response`。
 
 后续可选（一期不做，设计上留口）：

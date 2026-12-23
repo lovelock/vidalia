@@ -117,8 +117,7 @@ impl TlsConfig {
             }
             TlsBackend::Auto => {
                 #[allow(unused_variables)]
-                let has_material =
-                    !self.ca_certs_der.is_empty() || self.client_identity.is_some();
+                let has_material = !self.ca_certs_der.is_empty() || self.client_identity.is_some();
                 #[cfg(feature = "rustls-tls")]
                 {
                     Ok(TlsBackend::Rustls)
