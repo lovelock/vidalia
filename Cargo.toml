@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Onion-middleware-first HTTP client with a blocking default facade and an async core"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/lovelock/vidalia"
 
 [lib]
 name = "vidalia"
