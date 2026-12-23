@@ -1,79 +1,79 @@
-# vidalia — 洋葱中间件优先的 Rust HTTP 客户端（设计文档）
+# vidalia — An Onion-Middleware-First Rust HTTP Client (Design Document)
 
-> 状态：v0.1.0 已实现，本文档随当前代码更新
-> 包名：`vidalia`
+> Status: v0.1.1 implemented; this document is updated with the current code
+> Package name: `vidalia`
 
-## 1. 目标与原则
+## 1. Goals and Principles
 
-这个项目首要解决的不是“再造一个 HTTP 客户端”，而是让**业务中间件成为一等公民**：
+The primary aim of this project is not to "build another HTTP client", but to make **business middleware a first-class citizen**:
 
-- 写一个认证、签名、租户路由、审计、缓存、降级、响应预处理中间件，应该像写普通 `async fn` 一样直接。
-- 洋葱模型：请求从外向内穿过每一层，响应从内向外返回；每层可以修改、短路、重试或包装 body。
-- 默认同步 API，同时提供同源的异步 API。中间件逻辑只写一份（异步），同步客户端负责屏蔽 runtime 细节。
-- 不引 tower：不使用 `Service` / `Layer` / `poll_ready` 那套抽象，核心只有 `Handler`、`Middleware`、`Next` 三个概念。
-- 协议栈不自研：传输层基于 `hyper`（HTTP/1.1、HTTP/2、连接池、流式 body），TLS 基于 `hyper-rustls`（默认）或 `native-tls`。
-- 管道内零拷贝：请求/响应/Options 在中间件之间按值移动、原地修改；只有重试、重定向这类必须重放请求的地方才 clone，且 body 使用 `Bytes` 引用计数克隆。
-- 声明式 builder，对自动补全友好；Cargo features 按能力分块，可裁剪。
+- Writing an authentication, signing, tenant routing, audit, caching, degradation, or response-preprocessing middleware should be as straightforward as writing an ordinary `async fn`.
+- Onion model: requests pass from the outside inward through every layer, responses return from the inside outward; each layer can modify, short-circuit, retry, or wrap the body.
+- Blocking API by default, with an async API from the same source. Middleware logic is written only once (async); the blocking client hides runtime details.
+- No tower: do not use the `Service` / `Layer` / `poll_ready` abstractions; the core has only three concepts: `Handler`, `Middleware`, `Next`.
+- No self-built protocol stack: the transport layer is based on `hyper` (HTTP/1.1, HTTP/2, connection pool, streaming body), and TLS is based on `hyper-rustls` (default) or `native-tls`.
+- Zero-copy within the pipeline: requests/responses/Options move by value between middleware and are mutated in place; cloning happens only where requests must be replayed, such as retries and redirects, and body cloning uses `Bytes` reference-counted cloning.
+- Declarative builder, autocomplete-friendly; Cargo features are grouped by capability and can be trimmed.
 
-非目标：
+Non-goals:
 
-- 不照搬 Guzzle 的 PHP API 名称和数组式 options。
-- 不提供 `tower::Service` 兼容层。
-- 不把阻塞 API 做成每层方法内部临时 `block_on` 异步调用；同步与异步只在客户端门面分叉，同步门面由调用线程驱动请求与响应体。
-- 暂不支持单请求临时插入中间件；用派生客户端（`with_middleware`）或请求扩展控制已有中间件。
+- Do not copy Guzzle's PHP API names or array-style options.
+- Do not provide a `tower::Service` compatibility layer.
+- Do not implement the blocking API as a temporary `block_on` async call inside each layer method; blocking and async fork only at the client facade, and the blocking facade drives requests and response bodies from the calling thread.
+- Per-request ad hoc middleware insertion is not supported for now; use a derived client (`with_middleware`) or request extensions to control existing middleware.
 
-## 2. 层次架构
+## 2. Layered Architecture
 
-请求向下（外 → 内），响应向上（内 → 外）：
+Requests go down (outer → inner), responses go up (inner → outer):
 
 ```
-请求方向
+Request direction
 ──────────────────────────────────────────────────────────────►
 
-  ┌──────────────┐  http_errors：默认开，响应回到这里时把 4xx/5xx 转为 Err
-  │  http_errors │  （最外层；关闭后 4xx/5xx 正常作为 Response 返回）
+  ┌──────────────┐  http_errors: on by default; when a response returns here, turns 4xx/5xx into Err
+  │  http_errors │  (outermost; when disabled, 4xx/5xx are returned normally as Response)
   ├──────────────┤
-  │    retry     │  Options.retry 为 None 时是透明的；重试时重复调用 next
+  │    retry     │  Transparent when Options.retry is None; on retry, calls next repeatedly
   ├──────────────┤
-  │   redirect   │  跟随 3xx；每次跳转调用 next
+  │   redirect   │  Follows 3xx; calls next on each hop
   ├──────────────┤
-  │   cookies    │  Options.cookie_store 为 None 时是透明的
+  │   cookies    │  Transparent when Options.cookie_store is None
   ├──────────────┤
-  │  用户 .push  │  业务中间件，按 push 顺序排列（先 push 的在外层）
-  │   的中间件   │  每次重试、每次重定向都会重新经过这里
+  │  user .push  │  Business middleware, ordered by push order (pushed earlier is outer)
+  │  middleware  │  Re-entered on every retry and every redirect
   ├──────────────┤
-  │  decompress  │  按 Content-Encoding 流式解码响应体，不整包缓冲
+  │  decompress  │  Stream-decodes the response body according to Content-Encoding, without whole-body buffering
   ├──────────────┤
-  │  handler     │  hyper 传输（或 MockHandler）
+  │  handler     │  hyper transport (or MockHandler)
   └──────────────┘
 
 ◄──────────────────────────────────────────────────────────────
-响应方向
+Response direction
 ```
 
-说明：
+Notes:
 
-- **业务中间件默认位于 retry/redirect/cookies 之内、decompress 之外**。这样认证头、签名、时间戳会在每次重试、每次重定向跳转时重新计算；响应 body 到达业务层时已经过解压（以流包装形式，不提前读全量）；cookies 从内层拿到 `Set-Cookie` 后再决定是否跳转。
-- `Accept-Encoding` 在请求进入中间件栈之前由客户端根据 `Options.decompress` 与编译期启用的 codec 补上（用户已显式设置则不覆盖；头值用 `OnceLock` 缓存），而不是由 decompress 中间件在请求路径上加。这样签名中间件能看到并签名最终会发送的完整请求头。
-- 需要完全自定义层序时，用 `.without_default_middleware()` 关掉默认栈，再用公开的内置中间件构造函数和自己写的中间件按任意顺序 `.push()`，最后仍由 builder 接上 handler。
-- 传输相关选项（`on_stats`、`progress`、`sink`、超时）不是中间件层：
-  - `on_stats`、`progress`、超时由 handler/body 包装执行；
-  - `sink` 在门面层处理：中间件栈返回成功后，若设置了 sink，将（已解压、已过业务响应的）响应体流完整写入目标，再把 body 置空返回。因此 `send` 返回时下载已完成。
-- 内置层在对应 Options 无操作可做时 `Middleware::is_noop(&opts)` 返回 true，`Next::run` 在装箱前直接跳过它们；这不会改变层序或用户中间件每次重试/重定向重新经过的语义。
+- **Business middleware is by default inside retry/redirect/cookies and outside decompress**. This way authentication headers, signatures, and timestamps are recomputed on every retry and every redirect hop; when the response body reaches the business layer it is already decompressed (as a stream wrapper, not read fully in advance); cookies receive `Set-Cookie` from the inner layer before deciding whether to redirect.
+- `Accept-Encoding` is added by the client before the request enters the middleware stack, based on `Options.decompress` and the codecs enabled at compile time (an explicitly set user value is not overwritten; the header value is cached with `OnceLock`), rather than added by the decompress middleware on the request path. This lets the signing middleware see and sign the complete final headers that will be sent.
+- For complete custom layer ordering, use `.without_default_middleware()` to disable the default stack, then `.push()` the public built-in middleware constructors and your own middleware in any order; the builder still attaches the handler at the end.
+- Transport-related options (`on_stats`, `progress`, `sink`, timeouts) are not middleware layers:
+  - `on_stats`, `progress`, and timeouts are executed by the handler/body wrapper;
+  - `sink` is handled at the facade layer: after the middleware stack returns success, if sink is set, the (already decompressed, business-processed) response body stream is fully written to the target, then the body is emptied before returning. Thus `send` returns after the download has completed.
+- A built-in layer returns true from `Middleware::is_noop(&opts)` when the corresponding Options has nothing to do, and `Next::run` skips it before boxing; this does not change layer order or the semantics of user middleware being re-entered on every retry/redirect.
 
-## 3. 核心类型与 trait
+## 3. Core Types and Traits
 
-全部位于核心模块，中间件作者通过 `use vidalia::middleware::*;` 引入；同步门面重导出同名的同步包装类型。
+All are located in the core module; middleware authors import them via `use vidalia::middleware::*;`; the blocking facade re-exports blocking wrapper types of the same names.
 
 ### 3.1 Request / Response / Body
 
 ```rust
 pub struct Request {
     method: Method,          // http::Method
-    uri: Uri,                // http::Uri（相对地址已在 RequestBuilder 中基于 base URI 解析）
+    uri: Uri,                // http::Uri (relative addresses already resolved against the base URI in RequestBuilder)
     headers: HeaderMap,      // http::HeaderMap
     body: Body,
-    extensions: Extensions,  // http::Extensions（值需 Clone + Send + Sync）
+    extensions: Extensions,  // http::Extensions (values must be Clone + Send + Sync)
     version: Version,
 }
 
@@ -86,7 +86,7 @@ pub struct Response {
 }
 ```
 
-核心 `Response`（异步，供中间件和 `AsyncClient` 使用）的便捷方法：
+Convenience methods on the core `Response` (async, used by middleware and `AsyncClient`):
 
 ```rust
 impl Response {
@@ -104,12 +104,12 @@ impl Response {
     #[cfg(feature = "json")]
     pub async fn json<T: DeserializeOwned>(self) -> Result<T>;
 
-    /// 若 body 是流，完整读入并替换为可重放的 Bytes，返回引用计数的克隆。
+    /// If the body is a stream, reads it fully and replaces it with replayable Bytes, returning a reference-counted clone.
     pub async fn buffer_body(&mut self) -> Result<Bytes>;
 }
 ```
 
-`Request` 同样有各字段访问器和 `buffer_body`：
+`Request` similarly has accessors for each field and `buffer_body`:
 
 ```rust
 impl Request {
@@ -122,20 +122,20 @@ impl Request {
     pub fn extensions(&self) -> &Extensions;
     pub fn extensions_mut(&mut self) -> &mut Extensions;
 
-    /// 仅当 body 为空或 Bytes 时返回 Some；Stream 返回 None。
+    /// Returns Some only when the body is empty or Bytes; returns None for Stream.
     pub fn try_clone(&self) -> Option<Request>;
-    /// 把流式 body 读入并替换为 Bytes，之后可重放。
+    /// Reads a streaming body into Bytes and replaces it, making it replayable.
     pub async fn buffer_body(&mut self) -> Result<Bytes>;
 }
 ```
 
-`Body` 三态：
+`Body` has three states:
 
 ```rust
 pub enum Body {
     Empty,
-    Bytes(Bytes),        // 可重放；clone 仅增加引用计数，O(1)
-    Stream(BoxBody),     // 一次性流，不可重放，不可 clone
+    Bytes(Bytes),        // replayable; clone only increments the reference count, O(1)
+    Stream(BoxBody),     // one-shot stream, not replayable, cannot be cloned
 }
 
 impl Body {
@@ -151,47 +151,47 @@ impl Body {
 }
 ```
 
-`Body` 实现 `http_body::Body<Data = Bytes, Error = Error>`，便于与 hyper 和 `http-body-util` 互通。所有字符串、`Vec<u8>`、`Bytes` 转 `Body` 时走 `Bytes` 路径（`Vec<u8>`/`String` 转 `Bytes` 不复制字节）。
+`Body` implements `http_body::Body<Data = Bytes, Error = Error>` for interoperability with hyper and `http-body-util`. When converting any string, `Vec<u8>`, or `Bytes` into `Body`, it takes the `Bytes` path (`Vec<u8>`/`String` to `Bytes` copies no bytes).
 
 ### 3.2 Options
 
-`Options` 是每请求配置快照，模板来自 `ClientBuilder` 的设置，`RequestBuilder` 可逐项覆盖。字段公开、`Clone`、`#[non_exhaustive]`，中间件可以直接读取或修改后传给下一层（修改只影响下游和本次请求）。内部回调、cookie store 都是 `Arc`，clone 很便宜。
+`Options` is a per-request configuration snapshot, templated from `ClientBuilder` settings, with per-field overrides via `RequestBuilder`. Fields are public, `Clone`, `#[non_exhaustive]`; middleware can directly read or modify them and pass them to the next layer (modifications affect only downstream and this request). Internal callbacks and the cookie store are `Arc`, so cloning is cheap.
 
 ```rust
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Options {
-    // —— 传输 ——
-    pub timeout: Option<Duration>,                 // 单次传输总超时（连接+响应头+响应体流）
-    pub connect_timeout: Option<Duration>,         // 建立连接超时
+    // -- transport --
+    pub timeout: Option<Duration>,                 // single-transfer total timeout (connection + response head + response body stream)
+    pub connect_timeout: Option<Duration>,         // connection establishment timeout
     pub http_version: HttpVersionPreference,       // Auto / Http1Only / Http2Only / Http2PriorKnowledge
-    pub proxy: Option<ProxyConfig>,                // 请求级可覆盖
-    pub verify_tls: bool,                          // 默认 true；请求级可覆盖（走连接配置缓存）
+    pub proxy: Option<ProxyConfig>,                // overridable per request
+    pub verify_tls: bool,                          // default true; overridable per request (goes through connection config cache)
 
-    // —— 内置中间件行为 ——
-    pub retry: Option<RetryPolicy>,                // 默认 None（不重试）
-    pub redirect: RedirectPolicy,                  // 默认 limited(5)
-    pub http_errors: bool,                         // 默认 true
-    pub decompress: bool,                          // 默认 true（需 decompress feature）
-    pub cookie_store: Option<Arc<dyn CookieStore>>,// 默认 None
+    // -- built-in middleware behavior --
+    pub retry: Option<RetryPolicy>,                // default None (no retry)
+    pub redirect: RedirectPolicy,                  // default limited(5)
+    pub http_errors: bool,                         // default true
+    pub decompress: bool,                          // default true (requires the decompress feature)
+    pub cookie_store: Option<Arc<dyn CookieStore>>,// default None
 
-    // —— 观测 / 收尾 ——
+    // -- observability / finishing --
     pub on_stats: Option<Arc<dyn Fn(TransferStats) + Send + Sync>>,
     pub progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
     pub sink: Option<Sink>,
 }
 ```
 
-`Options` 不承载业务自定义数据——那属于 `Request` / `Response` 的 `extensions`。这样内置设置与业务扩展不会混在一起。
+`Options` does not carry business custom data — that belongs in `Request` / `Response` `extensions`. In this way built-in settings and business extensions do not get mixed together.
 
-超时语义：
+Timeout semantics:
 
-- `connect_timeout`：从尝试建立连接到连接建立完成。
-- `timeout`：单次传输从开始到响应体完全消费；对返回的流式响应体施加同样的超时包装，因此慢速 body 也会在超时后以 `Error::Timeout` 失败。
-- retry 的每次尝试、redirect 的每一跳都重新计时。
-- 阻塞客户端在读 body 时同样受 `timeout` 约束。
+- `connect_timeout`: from attempting to establish a connection until connection setup completes.
+- `timeout`: single transfer from start until the response body is fully consumed; the same timeout wrapper is applied to returned streaming response bodies, so slow bodies also fail with `Error::Timeout` after the timeout.
+- Each retry attempt and each redirect hop restarts timing.
+- The blocking client reading a body is likewise constrained by `timeout`.
 
-TLS/代理的连接池策略：hyper 的 connector 和协议偏好决定连接池。传输层内部维护按 `(proxy, verify_tls, http_version)` 等键索引的 `hyper_util::client::legacy::Client` 缓存，使请求级覆盖不会退化成每请求建连接池；客户端级别的 CA、客户端证书、身份仍由 `ClientBuilder` 配置。默认键的 client 在 build 时建立。
+TLS/proxy connection pool strategy: hyper's connector and protocol preference determine the connection pool. Internally the transport maintains a cache of `hyper_util::client::legacy::Client` keyed by `(proxy, verify_tls, http_version)` etc., so per-request overrides do not degrade into a connection pool per request; client-level CA, client certificate, and identity are still configured by `ClientBuilder`. The default-key client is created at build time.
 
 ### 3.3 Handler / Middleware / Next
 
@@ -207,25 +207,25 @@ pub trait Handler: Send + Sync + 'static {
 pub trait Middleware: Send + Sync + 'static {
     async fn handle(&self, req: Request, opts: Options, next: Next) -> Result<Response>;
 
-    /// 当前 Options 下是纯透传时返回 true；Next::run 会跳过该层（不调用 handle，也不装箱 future）。
+    /// Returns true when this layer is pure passthrough under the current Options; Next::run skips this layer (does not call handle or box the future).
     fn is_noop(&self, _opts: &Options) -> bool { false }
 }
 
 #[derive(Clone)]
-pub struct Next { /* Arc<层列表> + 当前下标 + handler，无生命周期参数 */ }
+pub struct Next { /* Arc<layer list> + current index + handler, no lifetime parameter */ }
 
 impl Next {
-    /// 调用下一层；可调用 0 次（短路）、1 次（正常）、多次（重试/重定向）。
+    /// Calls the next layer; may be called 0 times (short-circuit), 1 time (normal), or multiple times (retry/redirect).
     pub async fn run(&self, req: Request, opts: Options) -> Result<Response>;
 }
 ```
 
-要点：
+Key points:
 
-- `Next` 内部是 `Arc`，因此 `'static`、`Clone`、`Send + Sync`。它可以被放进 `async move` 块，不需要生命周期标注；`&self` 调用即可，也可以在同一层里并发调用多次（例如对冲请求的后续扩展）。
-- 用 `async-trait` 提供的 `#[async_trait]`，并在 crate 内重导出宏（`vidalia::async_trait`），避免用户自己对齐宏版本。代价是每个活跃层每请求一次 `BoxFuture` 分配和动态派发，相对网络 IO 可忽略；被 `is_noop` 跳过的内置空操作层不产生这项开销，层对象只在 build 时装箱一次。
-- 层与层之间没有共享可变请求：每层拿到拥有的 `Request`，要改就原地改，要往下传就 move 给 `next.run`。
-- 闭包 helper：
+- `Next` is `Arc` internally, so it is `'static`, `Clone`, `Send + Sync`. It can be placed in `async move` blocks with no lifetime annotations; call it with `&self`, and it can also be invoked multiple times concurrently within the same layer (e.g., a later hedging extension).
+- Uses `#[async_trait]` provided by `async-trait`, and re-exports the macro within the crate (`vidalia::async_trait`), so users do not have to align macro versions themselves. The cost is one `BoxFuture` allocation and dynamic dispatch per active layer per request, negligible relative to network I/O; built-in no-op layers skipped by `is_noop` incur none of this overhead, and layer objects are boxed only once at build time.
+- There is no shared mutable request between layers: each layer receives an owned `Request`; modify in place to change it, move it to `next.run` to pass it down.
+- Closure helper:
 
 ```rust
 pub fn middleware_fn<F, Fut>(f: F) -> impl Middleware
@@ -234,24 +234,24 @@ where
     Fut: Future<Output = Result<Response>> + Send + 'static;
 ```
 
-### 3.4 错误模型
+### 3.4 Error Model
 
-核心错误是单一枚举，不是 `BoxError` 别名；中间件可以直接 `match` / 使用断言方法，自定义错误通过 `Error::custom` 放入 `Other` 并可 downcast。
+The core error is a single enum, not a `BoxError` alias; middleware can `match` on it directly or use predicate methods, and custom errors are placed into `Other` via `Error::custom` and can be downcast.
 
 ```rust
 #[non_exhaustive]
 pub enum Error {
-    Builder(BuilderError),          // 非法 base URI、TLS 配置等
-    InvalidRequest(InvalidRequest), // 非法请求（例如无法解析的 header）
-    Connect(ConnectError),          // DNS、拒绝连接、连接重置等
-    Timeout(TimeoutError),          // 含 phase：Connect / ResponseHead / Body
+    Builder(BuilderError),          // invalid base URI, TLS configuration, etc.
+    InvalidRequest(InvalidRequest), // invalid request (e.g., unparseable header)
+    Connect(ConnectError),          // DNS, connection refused, connection reset, etc.
+    Timeout(TimeoutError),          // includes phase: Connect / ResponseHead / Body
     Tls(TlsError),
     Proxy(ProxyError),
-    Redirect(TooManyRedirects),     // 超过 redirect 上限
-    HttpStatus(HttpStatusError),    // http_errors 中间件产生；携带 status + Response + method/uri
-    Decode(DecodeError),            // JSON/文本解码、解压失败
-    Body(BodyError),                // 读取请求/响应体失败
-    Other(BoxError),                // Error::custom(...) / 中间件自定义错误
+    Redirect(TooManyRedirects),     // exceeded redirect limit
+    HttpStatus(HttpStatusError),    // produced by the http_errors middleware; carries status + Response + method/uri
+    Decode(DecodeError),            // JSON/text decoding, decompression failure
+    Body(BodyError),                // failed to read request/response body
+    Other(BoxError),                // Error::custom(...) / middleware custom error
 }
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -259,30 +259,30 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 impl Error {
     pub fn is_timeout(&self) -> bool;
     pub fn is_connect(&self) -> bool;
-    pub fn status(&self) -> Option<StatusCode>;      // 仅 HttpStatus
-    pub fn response(&self) -> Option<&Response>;     // 仅 HttpStatus，异步侧使用
+    pub fn status(&self) -> Option<StatusCode>;      // HttpStatus only
+    pub fn response(&self) -> Option<&Response>;     // HttpStatus only, used on the async side
     pub fn into_response(self) -> Option<Response>;
     pub fn custom(err: impl Into<BoxError>) -> Self;
-    pub fn is<E: std::error::Error + 'static>(&self) -> bool; // 沿 source 链查找
+    pub fn is<E: std::error::Error + 'static>(&self) -> bool; // searches along the source chain
     pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E>;
 }
 ```
 
-`HttpStatusError` 保留完整 `Response`（包括错误响应体），用户可读取业务错误 JSON，而不是只能看到状态码。它同时保存 method、uri 快照，弥补请求已被消费/移动的上下文。
+`HttpStatusError` retains the full `Response` (including the error response body), so users can read the business error JSON rather than only seeing the status code. It also stores method and uri snapshots to compensate for context where the request has already been consumed/moved.
 
-同步侧错误：`vidalia::Error` 是同步门面错误类型，提供同样的断言和访问方法；其中 `HttpStatus` 携带的是同步 `Response`（`err.response()?.text()?` 可直接读取错误体）。内部由核心错误映射而来。
+Blocking-side errors: `vidalia::Error` is the blocking facade error type, providing the same predicates and accessors; its `HttpStatus` carries the blocking `Response` (`err.response()?.text()?` can directly read the error body). Internally it is mapped from the core error.
 
-### 3.5 扩展数据（Extensions）
+### 3.5 Extensions
 
-- 每请求业务上下文：`RequestBuilder::extension(value)` 存入 `Request.extensions`，中间件用 `req.extensions().get::<TenantId>()` 读取；中间件也可以在向下传递前插入/修改扩展。
-- 中间件向后传递结果或元数据：写入 `Response.extensions`（内置中间件会写入如 `RetryCount`、`RedirectHistory` 这类可选元数据）。
-- `http::Extensions` 的值要求 `Clone + Send + Sync + 'static`；大对象请包 `Arc<T>`，这样重试 clone 请求时只是引用计数加一。
+- Per-request business context: `RequestBuilder::extension(value)` stores into `Request.extensions`, and middleware reads it with `req.extensions().get::<TenantId>()`; middleware can also insert/modify extensions before passing down.
+- Middleware passes results or metadata back: write into `Response.extensions` (built-in middleware writes optional metadata such as `RetryCount`, `RedirectHistory`).
+- Values in `http::Extensions` require `Clone + Send + Sync + 'static`; wrap large objects in `Arc<T>` so that cloning the request on retry just increments the reference count.
 
-## 4. 对外 API（同步默认 + 异步同源）
+## 4. Public API (Blocking Default + Async Same Source)
 
-### 4.1 同步门面（默认）
+### 4.1 Blocking Facade (Default)
 
-根模块导出：`Client`、`ClientBuilder`、`RequestBuilder`、`Response`、`Error`。
+Root module exports: `Client`, `ClientBuilder`, `RequestBuilder`, `Response`, `Error`.
 
 ```rust
 use std::time::Duration;
@@ -312,24 +312,24 @@ let user: User = client
     .send()?
     .json()?;
 
-// 错误响应体仍可同步读取
+// Error response bodies can still be read synchronously
 let err = client.get("missing").send().unwrap_err();
 if let Some(resp) = err.response() {
     eprintln!("status={} body={}", resp.status(), resp.text().unwrap_or_default());
 }
 ```
 
-同步客户端内部实现：
+Blocking client internal implementation:
 
-- `blocking::Client` 拥有一个后台线程，运行私有的单线程 Tokio runtime；该 runtime 负责驱动传输 I/O 与定时器任务（hyper 连接任务、DNS/连接建立、定时器唤醒等），不再通过 channel 承接每次同步请求的调用。
-- 调用线程通过 `tokio::runtime::Handle::enter()` 进入该 runtime 上下文，并用自定义 `ThreadWaker`（`thread::park`/`unpark`）直接 poll 请求构造（含 `buffer_body`）、中间件栈/handler future、sink 写入与响应体读取。这样每个同步请求没有额外的跨线程 channel 派发往返，多个同步调用线程可以并行执行各自的请求 future，同时仍具备 Tokio 定时器/IO 上下文（例如响应体超时使用的 `sleep_until` 以及用户 handler/中间件中的 Tokio 原语）。
-- 因此同步 API 不会把 `async`/`.await` 暴露给调用方，也不会因为调用方处于别的 async runtime 中而 panic（代价是会阻塞调用线程，这是预期行为；在业务 async runtime 内调用时同样会占用当前线程直到完成）。
-- 阻塞 `Response`：`status()`、`headers()`、`extensions()`、`bytes()?`、`text()?`、`json::<T>()?`、`into_reader() -> impl Read`（流式读）、`copy_to(&mut impl Write)?`。响应体读取在调用线程 poll，并进入创建它的客户端 runtime handle；`Response`/`SyncBodyReader` 持有 runtime 的 `Arc`，drop `Client` 后仍可读取。`Response::bytes()` 的缓存/错误重放语义保持不变。
-- `Client` 是 `Send + Sync`，克隆共享底层 runtime 和连接池。
+- `blocking::Client` owns a background thread running a private single-threaded Tokio runtime; that runtime is responsible for driving transport I/O and timer tasks (hyper connection tasks, DNS/connection establishment, timer wakeups, etc.), and no longer receives each blocking request call via a channel.
+- The calling thread enters that runtime context via `tokio::runtime::Handle::enter()`, and directly polls request construction (including `buffer_body`), the middleware stack/handler future, sink writes, and response body reads using a custom `ThreadWaker` (`thread::park`/`unpark`). Thus each blocking request has no extra cross-thread channel dispatch round trip, multiple blocking caller threads can execute their own request futures in parallel, and Tokio timer/IO context is still available (e.g., `sleep_until` used for response body timeouts and Tokio primitives in user handlers/middleware).
+- Therefore the blocking API does not expose `async`/`.await` to callers, and does not panic because the caller is inside another async runtime (the cost is blocking the calling thread, which is expected behavior; calling from within a business async runtime also occupies the current thread until completion).
+- Blocking `Response`: `status()`, `headers()`, `extensions()`, `bytes()?`, `text()?`, `json::<T>()?`, `into_reader() -> impl Read` (streaming read), `copy_to(&mut impl Write)?`. Response body reads poll on the calling thread and enter the client runtime handle that created them; `Response`/`SyncBodyReader` hold the runtime's `Arc`, so they can still be read after `Client` is dropped. The caching/error-replay semantics of `Response::bytes()` remain unchanged.
+- `Client` is `Send + Sync`; clones share the underlying runtime and connection pool.
 
-### 4.2 异步门面
+### 4.2 Async Facade
 
-根模块导出：`AsyncClient`、`AsyncClientBuilder`、`AsyncRequestBuilder`，以及别名 `AsyncResponse`（= `core::Response`）、`AsyncError`（= `core::Error`）。
+Root module exports: `AsyncClient`, `AsyncClientBuilder`, `AsyncRequestBuilder`, plus aliases `AsyncResponse` (= `core::Response`) and `AsyncError` (= `core::Error`).
 
 ```rust
 let client = AsyncClient::builder()
@@ -341,48 +341,48 @@ let resp = client.get("users/1").send().await?;
 let text = resp.text().await?;
 ```
 
-异步 API 需要 Tokio runtime 上下文（hyper/tokio 的要求），本库不做 runtime 无关抽象。同步门面在调用线程进入私有 runtime handle 后驱动请求与响应体，从而屏蔽这一点。
+The async API requires a Tokio runtime context (a hyper/tokio requirement); this library makes no runtime-agnostic abstraction. The blocking facade enters the private runtime handle on the calling thread to drive requests and response bodies, thereby hiding this.
 
-同步与异步共享同一套 builder 配置逻辑、中间件栈和执行核心；只有 `send()` 的返回形式和响应体读取方式不同。
+Blocking and async share the same builder configuration logic, middleware stack, and execution core; only the return form of `send()` and how the response body is read differ.
 
 ### 4.3 RequestBuilder
 
-同步 `RequestBuilder` 与异步 `AsyncRequestBuilder` 共享方法集（内部共用配置结构，仅 `send` 不同）：
+Blocking `RequestBuilder` and async `AsyncRequestBuilder` share the same method set (sharing the configuration structure internally; only `send` differs):
 
-- 方法快捷方式：`client.get(uri)`、`post`、`put`、`patch`、`delete`、`head`、`options`、`request(method, uri)`。
-- URI：相对路径基于 `base_uri` 用 `url` crate 按 RFC 3986 拼接；支持绝对地址；query 通过 `.query(&[("k", "v")])` 追加（保留已有 query）；fragment 在发送时丢弃。没有 `base_uri` 且地址非绝对 → `Error::Builder`/`InvalidRequest`。
-- 头：`.header(name, value) -> Result<Self>`（可链式 `?`）、`.headers(HeaderMap) -> Self`；请求头优先于客户端默认头。
-- 认证辅助：`.bearer_auth(token)`、`.basic_auth(user, Some(pass))`。
-- body：`.body(impl Into<Body>)`、`.json(&T)?`（feature `json`，设置 `content-type: application/json`）、`.form(&pairs)`（urlencoded）、`.multipart(Multipart)`（feature `multipart`）；`.buffer_body()` 要求 `send` 前把流式 body 缓冲为可重放 `Bytes`（供重试/重定向使用）。
-- 每请求覆盖：`.timeout(..)`、`.connect_timeout(..)`、`.http_version(..)`、`.proxy(..)`、`.verify_tls(..)`、`.retry(option/policy)`、`.no_retry()`、`.redirect(policy)`、`.http_errors(bool)`、`.decompress(bool)`、`.on_stats(..)`、`.progress(..)`、`.sink(..)`。
-- 扩展：`.extension(value) -> Self`（无失败，写入 `Request.extensions`）。
+- Method shortcuts: `client.get(uri)`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request(method, uri)`.
+- URI: relative paths are joined against `base_uri` using the `url` crate per RFC 3986; absolute addresses are supported; query is appended via `.query(&[("k", "v")])` (preserving existing query); fragments are dropped at send time. No `base_uri` and the address is not absolute → `Error::Builder`/`InvalidRequest`.
+- Headers: `.header(name, value) -> Result<Self>` (chainable with `?`), `.headers(HeaderMap) -> Self`; request headers take precedence over client default headers.
+- Auth helpers: `.bearer_auth(token)`, `.basic_auth(user, Some(pass))`.
+- Body: `.body(impl Into<Body>)`, `.json(&T)?` (feature `json`, sets `content-type: application/json`), `.form(&pairs)` (urlencoded), `.multipart(Multipart)` (feature `multipart`); `.buffer_body()` requires buffering a streaming body into replayable `Bytes` before `send` (for retry/redirect).
+- Per-request overrides: `.timeout(..)`, `.connect_timeout(..)`, `.http_version(..)`, `.proxy(..)`, `.verify_tls(..)`, `.retry(option/policy)`, `.no_retry()`, `.redirect(policy)`, `.http_errors(bool)`, `.decompress(bool)`, `.on_stats(..)`, `.progress(..)`, `.sink(..)`.
+- Extensions: `.extension(value) -> Self` (infallible, writes into `Request.extensions`).
 
-## 5. 中间件与内置能力
+## 5. Middleware and Built-in Capabilities
 
-### 5.1 默认栈与组装
+### 5.1 Default Stack and Assembly
 
-`ClientBuilder::new()` 的默认配置：`http_errors = true`、`redirect = RedirectPolicy::limited(5)`、`decompress = true`（若 feature 开启）、其余按 `Options` 默认值（`retry = None`、无 cookie store）。默认栈包含内置中间件层；无对应配置时这些层是透明直通，并通过 `is_noop` 在 `Next::run` 中装箱前跳过。外层到内层顺序：
+Default configuration of `ClientBuilder::new()`: `http_errors = true`, `redirect = RedirectPolicy::limited(5)`, `decompress = true` (if the feature is enabled), the rest per `Options` defaults (`retry = None`, no cookie store). The default stack contains built-in middleware layers; without corresponding configuration these layers are transparent passthroughs and are skipped before boxing in `Next::run` via `is_noop`. Outer-to-inner order:
 
-`http_errors → retry → redirect → cookies → [用户 .push 层，按 push 顺序] → decompress → handler`
+`http_errors → retry → redirect → cookies → [user .push layers, in push order] → decompress → handler`
 
-- `.push(mw)` / `.push_fn(f)`：加入业务中间件组，先 push 的在外层。内置层的 `is_noop` 与 `handle` 早退条件一致：`HttpErrors`（`!http_errors`）、`Retry`（`retry.is_none()`）、`Redirect`（不跟随）、`Cookies`（`cookie_store.is_none()`）、`Decompress`（`!decompress`）。`client.with_middleware(mw)` / `client.with_middleware_fn(f)` 从已有客户端派生新客户端并插入同样的业务层，共享连接池、runtime 和中间件 `Arc`，开销很小。
-- `.without_default_middleware()`：不装配内置中间件，用户自行按任意顺序 push 公开的内置中间件（`HttpErrors`、`Retry`、`Redirect`、`Cookies`、`Decompress` 均有公开构造函数）和自定义层；handler 仍由 builder 接在最内层。
-- `.handler(impl Handler)`：替换最内层传输。`MockHandler` 和自定义传输走这个入口；启用 mock feature 后无需 hyper 也可运行完整管道。
+- `.push(mw)` / `.push_fn(f)`: adds to the business middleware group; the one pushed earlier is outer. The `is_noop` conditions of built-in layers match their `handle` early-exit conditions: `HttpErrors` (`!http_errors`), `Retry` (`retry.is_none()`), `Redirect` (not following), `Cookies` (`cookie_store.is_none()`), `Decompress` (`!decompress`). `client.with_middleware(mw)` / `client.with_middleware_fn(f)` derive a new client from an existing client and insert the same business layer, sharing the connection pool, runtime, and middleware `Arc`s, with very low overhead.
+- `.without_default_middleware()`: does not assemble built-in middleware; users push the public built-in middleware in any order (`HttpErrors`, `Retry`, `Redirect`, `Cookies`, `Decompress` all have public constructors) along with custom layers; the handler is still attached at the innermost position by the builder.
+- `.handler(impl Handler)`: replaces the innermost transport. `MockHandler` and custom transports go through this entry; with the mock feature enabled, the full pipeline can run without hyper.
 
-### 5.2 内置中间件
+### 5.2 Built-in Middleware
 
-所有内置中间件都是普通 `Middleware` 实现，只依赖公开 API，不使用特权内部接口。
+All built-in middleware are ordinary `Middleware` implementations that depend only on public API and do not use privileged internal interfaces.
 
-| 中间件 | 读取的 Options | 行为 |
+| Middleware | Options read | Behavior |
 |---|---|---|
-| `HttpErrors` | `http_errors` | 响应回到最外层时，若状态为 400..=599 则转为 `Error::HttpStatus`，附带完整响应；否则透传。请求路径无操作。 |
-| `Retry` | `retry: Option<RetryPolicy>` | 按策略决定是否重试：默认只重试幂等方法（GET/HEAD/PUT/DELETE/OPTIONS/TRACE），重试条件默认含连接错误、超时、429、500、502、503、504。每次尝试前 `try_clone` 请求（body 必须可重放）并重新走内层；指数退避加抖动，支持 `Retry-After` 头与 `max_delay`；成功后向响应扩展写入 `RetryCount`。body 不可重放时停止重试并返回最后一次的错误/响应。 |
-| `Redirect` | `redirect` | 301/302/303/307/308 跟随最多 N 跳；按 RFC 3986 解析相对 Location；跨 origin 时移除 `Authorization`、`Cookie`、`Proxy-Authorization`；301/302 的 POST 和 303 转 GET 并丢弃 body；307/308 保持方法与 body，需要请求可重放（流式 body 无法重放时返回明确的 `Error`）；上限超出返回 `Error::Redirect`；响应扩展写入重定向历史/最终 URL。无 Location 时原样返回 3xx。 |
-| `Cookies` | `cookie_store` | 请求路径从 store 取匹配 URL 的 cookie 加入 `Cookie` 头（用户已设置的不覆盖，按需合并）；响应路径解析 `Set-Cookie` 写回 store（在 redirect 决定跳转之前完成）。`CookieStore` 是公开 trait，默认内存实现满足 domain/path/secure/expires 基础规则，可自行实现持久化 store 并通过 `.cookie_store(Arc<dyn CookieStore>)` 共享。 |
-| `Decompress` | `decompress` | 仅响应路径：无 `Content-Encoding` 时直接放行；否则根据 `Content-Encoding`（gzip / x-gzip / deflate / br / zstd，支持多重编码逆序解码）处理。HEAD 与 304 不包装 body，保留描述所选表示的 `content-encoding` 与 `content-length`；204/1xx、`content-length: 0` 或其他已知空 body 响应跳过解码并移除这两个头；其余响应把 body 包装成流式解码流（不整包缓冲）并移除这两个头。解码失败在读取流时以 `Error::Decode`/`Error::Body` 暴露。请求路径不修改头（`Accept-Encoding` 由客户端发请求前按 `decompress` 补充）。 |
-| `History`（feature） | 无（独立工具） | 可选公开工具中间件，记录每次经过它的请求快照（method/uri/headers，可选 body 缓冲）；用户通过 `.push(history.clone())` 主动挂载，读取 `Arc<Mutex<Vec<RequestSnapshot>>>`。不在默认栈内。 |
+| `HttpErrors` | `http_errors` | When a response returns to the outermost layer, if the status is 400..=599, turns it into `Error::HttpStatus` with the full response attached; otherwise passes through. No-op on the request path. |
+| `Retry` | `retry: Option<RetryPolicy>` | Decides whether to retry according to the policy: by default retries only idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE), default retry conditions include connect errors, timeouts, 429, 500, 502, 503, 504. Before each attempt `try_clone` the request (body must be replayable) and re-enter the inner layers; exponential backoff with jitter, supports `Retry-After` header and `max_delay`; on success writes `RetryCount` to the response extensions. When the body is not replayable, stops retrying and returns the last error/response. |
+| `Redirect` | `redirect` | Follows 301/302/303/307/308 for up to N hops; resolves relative Location per RFC 3986; on cross-origin strips `Authorization`, `Cookie`, `Proxy-Authorization`; 301/302 POST and 303 convert to GET and drop the body; 307/308 keep method and body, requiring the request to be replayable (returns a clear `Error` when a streaming body cannot be replayed); exceeding the limit returns `Error::Redirect`; response extensions record redirect history/final URL. Without Location, returns the 3xx as-is. |
+| `Cookies` | `cookie_store` | Request path fetches cookies matching the URL from the store and adds a `Cookie` header (does not overwrite user-set ones, merges as needed); response path parses `Set-Cookie` back into the store (completed before redirect decides to follow). `CookieStore` is a public trait; the default in-memory implementation satisfies basic domain/path/secure/expires rules, and custom persistent stores can be implemented and shared via `.cookie_store(Arc<dyn CookieStore>)`. |
+| `Decompress` | `decompress` | Response path only: passes through directly without `Content-Encoding`; otherwise handles per `Content-Encoding` (gzip / x-gzip / deflate / br / zstd, supporting reverse-order decoding of multiple encodings). HEAD and 304 do not wrap the body, retaining `content-encoding` and `content-length` describing the selected representation; 204/1xx, `content-length: 0`, or other known empty-body responses skip decoding and remove these two headers; other responses wrap the body into a streaming decode stream (no whole-body buffering) and remove these two headers. Decode failures surface as `Error::Decode`/`Error::Body` when the stream is read. The request path does not modify headers (`Accept-Encoding` is added by the client before sending according to `decompress`). |
+| `History` (feature) | none (standalone tool) | Optional public utility middleware that records a snapshot of every request passing through it (method/uri/headers, optionally buffered body); users attach it via `.push(history.clone())` and read `Arc<Mutex<Vec<RequestSnapshot>>>`. Not in the default stack. |
 
-`RetryPolicy` 与 `RedirectPolicy` 是独立配置类型，支持 builder 式构造：
+`RetryPolicy` and `RedirectPolicy` are independent configuration types supporting builder-style construction:
 
 ```rust
 RetryPolicy::exponential(3)
@@ -391,18 +391,18 @@ RetryPolicy::exponential(3)
     .jitter(true)
     .retry_statuses([429, 500, 502, 503, 504])
     .retry_errors(|e| e.is_timeout() || e.is_connect())
-    .retry_non_idempotent(false)   // 默认 false；开启后 POST 等也可重试（要求 body 可重放）
+    .retry_non_idempotent(false)   // default false; when enabled, POST etc. can also be retried (requires a replayable body)
     .honor_retry_after(true);
 
-RedirectPolicy::limited(5)         // 默认
+RedirectPolicy::limited(5)         // default
     .max_hops(10)
-    .none()                        // 关闭跟随
-    .follow_https_only(true);      // 可选：禁止降级到 http
+    .none()                        // disable following
+    .follow_https_only(true);      // optional: forbid downgrading to http
 ```
 
-### 5.3 业务中间件写法示例
+### 5.3 Business Middleware Examples
 
-有状态认证（结构体）：
+Stateful authentication (struct):
 
 ```rust
 use vidalia::async_trait;
@@ -424,19 +424,19 @@ impl Middleware for Auth {
 }
 ```
 
-签名/响应预处理（读写 body）：
+Signing/response preprocessing (read/write body):
 
 ```rust
 #[async_trait]
 impl Middleware for SignAndDecode {
     async fn handle(&self, mut req: Request, opts: Options, next: Next) -> Result<Response> {
-        // 请求体按需缓冲：流只会被读一次，之后变成可重放 Bytes
+        // Buffer the request body on demand: the stream is read only once, then becomes replayable Bytes
         let body = req.buffer_body().await?;
         let sig = sign(self.key.as_ref(), req.method(), req.uri(), req.headers(), &body);
         req.headers_mut().insert("x-signature", sig.parse().map_err(Error::custom)?);
         let mut resp = next.run(req, opts).await?;
 
-        // 响应侧：不需要 body 就直接改头；需要就 buffer_body
+        // Response side: modify headers directly if no body access is needed; call buffer_body if needed
         resp.headers_mut().insert("x-served-by", HeaderValue::from_static("gw"));
         if resp
             .headers()
@@ -445,7 +445,7 @@ impl Middleware for SignAndDecode {
             == Some("application/json")
         {
             let bytes = resp.buffer_body().await?;
-            let decrypted = decrypt(self.key.as_ref(), &bytes)?; // 一次必要复制/分配
+            let decrypted = decrypt(self.key.as_ref(), &bytes)?; // one necessary copy/allocation
             *resp.body_mut() = Body::from_bytes(decrypted);
         }
         Ok(resp)
@@ -453,24 +453,24 @@ impl Middleware for SignAndDecode {
 }
 ```
 
-一次性逻辑通过 `push_fn` / `middleware_fn` 闭包；有生命周期/共享状态、需要构成命名类型的逻辑实现 trait。两者可混用。
+One-off logic uses `push_fn` / `middleware_fn` closures; logic with lifetimes/shared state or that needs to form a named type implements the trait. The two can be mixed.
 
-短路与回退：
+Short-circuit and fallback:
 
 ```rust
 let cached = client.with_middleware_fn(|req, _opts, next| async move {
     if let Some(resp) = cache.get(req.uri()).await {
-        return Ok(resp);           // 不调用 next
+        return Ok(resp);           // do not call next
     }
     let resp = next.run(req, _opts).await?;
     if resp.status().is_server_error() {
-        return Ok(fallback_response());  // 捕获 inner 错误后降级
+        return Ok(fallback_response());  // catch inner error and fall back
     }
     Ok(resp)
 });
 ```
 
-并行对冲（后续自然可做，因为 `Next: Clone + Sync` 且 `run(&self)`）：
+Parallel hedging (naturally possible later because `Next: Clone + Sync` and `run(&self)`):
 
 ```rust
 let (a, b) = tokio::join!(
@@ -479,49 +479,49 @@ let (a, b) = tokio::join!(
 );
 ```
 
-## 6. Body 与流式语义
+## 6. Body and Streaming Semantics
 
-- **可重放**：`Body::Bytes` / `Empty`。JSON、表单、字符串、小文件读入内存等默认走 `Bytes`，重试、307/308 重定向、`try_clone` 都只做引用计数克隆。
-- **一次性**：`Body::Stream`。例如流式上传、`tokio::fs::File` 流、channel body。
-  - 重试遇到不可重放 body：不重试，返回最后一次尝试的结果。
-  - 307/308 重定向遇到不可重放 body：返回明确错误（不静默丢 body 或发空 body）；301/302/303 转 GET 则不需要重放。
-  - 用户想对一次性流启用重试/重定向，在 RequestBuilder 上 `.buffer_body()`；或中间件里 `req.buffer_body().await?`，由业务自行决定内存代价。
-- **缓冲时机**：`buffer_body()` 只在调用处发生一次，返回 `Bytes` 克隆；之后 body 保持可重放，后续中间件不再复制。
-- **响应流式**：默认不缓冲；`into_body()` / `into_stream()` / 阻塞 `into_reader()` 逐块读取。解压、进度、业务包装都是流式包装。
-- **sink**：设置 `Options.sink` 后，内部执行在中间件栈成功返回后把响应体流完整写入目标再返回（响应体置空，状态/头/扩展保留）；下载过程中同样触发传输层进度。若最终响应被 `http_errors` 转为 Err，则不写 sink；用户可 `.http_errors(false)` 让错误响应体也可落盘。
-- **错误与流**：连接问题可在 `handle` 返回时成为 `Error::Connect`/`Timeout`；body 中途断开或解压损坏则在读取响应体时以 `Error::Body`/`Decode` 出现（不会假装成功）。
-- **progress**：传输层字节级回调（上传为请求线上字节，下载为解压前的线上字节），随流式读写触发；`Progress { direction, transferred, total: Option<u64> }`。
+- **Replayable**: `Body::Bytes` / `Empty`. JSON, forms, strings, small files read into memory, etc. default to `Bytes`; retry, 307/308 redirects, and `try_clone` only perform reference-counted clones.
+- **One-shot**: `Body::Stream`. For example, streaming uploads, `tokio::fs::File` streams, channel bodies.
+  - Retry encountering a non-replayable body: no retry, returns the result of the last attempt.
+  - 307/308 redirect encountering a non-replayable body: returns a clear error (does not silently drop the body or send an empty body); 301/302/303 converting to GET do not require replay.
+  - Users who want retry/redirect for a one-shot stream can use `.buffer_body()` on RequestBuilder; or `req.buffer_body().await?` in middleware, leaving the memory cost to the business logic.
+- **Buffering timing**: `buffer_body()` happens only once at the call site and returns a `Bytes` clone; the body remains replayable afterwards, and later middleware does not copy again.
+- **Response streaming**: not buffered by default; `into_body()` / `into_stream()` / blocking `into_reader()` read chunk by chunk. Decompression, progress, and business wrappers are all streaming wrappers.
+- **sink**: after setting `Options.sink`, internal execution writes the full response body stream to the target after the middleware stack returns success and before returning (the body is emptied, status/headers/extensions are preserved); transport progress is also triggered during the download. If the final response is converted to Err by `http_errors`, sink is not written; users can use `.http_errors(false)` so error response bodies can also be written to disk.
+- **Errors and streams**: connection problems can surface as `Error::Connect`/`Timeout` when `handle` returns; mid-body disconnects or corrupt decompression surface as `Error::Body`/`Decode` when reading the response body (never pretending success).
+- **progress**: transport-layer byte-level callback (upload = request on-wire bytes, download = on-wire bytes before decompression), triggered as streaming reads/writes occur; `Progress { direction, transferred, total: Option<u64> }`.
 
-## 7. 所有权与性能设计
+## 7. Ownership and Performance Design
 
-### 7.1 热路径零拷贝
+### 7.1 Hot-Path Zero-Copy
 
-正常请求（无重试/重定向/读 body）：
+Normal request (no retry/redirect/body read):
 
-- 每层接收拥有的 `Request` 和 `Options`，原地改 headers/body/extensions，再把所有权 move 给 `next.run`；move 不复制堆上的 headers 缓冲、body 字节、URL 字符串。
-- 响应从 handler 向上同样按值 move、原地修改；没有 PSR-7 式每层新建对象。
-- `Options` 在普通路径上不需要 clone；只有 retry/redirect 需要重放时才 clone（内部 Arc 字段廉价）。
-- 中间件栈用 `Arc<Chain>`（`Box<[Arc<dyn Middleware>]>` + handler）共享；派生客户端只克隆引用。
-- 不计入网络 IO 的固定开销：每个活跃层每请求一次 `BoxFuture` 装箱 + 动态派发；无对应配置的内置层由 `is_noop` 在装箱前跳过。
-- 请求构造在 `default_headers` 为空时直接 move 请求自身的 `HeaderMap`，不合并也不深拷贝整表；`Accept-Encoding` 头值在首次构造后由 `OnceLock` 缓存并克隆。
+- Each layer receives an owned `Request` and `Options`, modifies headers/body/extensions in place, then moves ownership to `next.run`; moving does not copy the heap-allocated headers buffer, body bytes, or URL strings.
+- Responses likewise move by value from the handler upward and are modified in place; there is no PSR-7 style per-layer new object.
+- `Options` does not need cloning on the normal path; it is cloned only when retry/redirect needs replay (internal Arc fields are cheap).
+- The middleware stack is shared via `Arc<Chain>` (`Box<[Arc<dyn Middleware>]>` + handler); derived clients clone only references.
+- Fixed overhead excluding network I/O: one `BoxFuture` boxing + dynamic dispatch per active layer per request; built-in layers without corresponding configuration are skipped before boxing by `is_noop`.
+- Request construction directly moves the request's own `HeaderMap` when `default_headers` is empty, without merging or deep-copying the whole table; the `Accept-Encoding` header value is cached by `OnceLock` after first construction and cloned.
 
-### 7.2 共享数据与克隆边界
+### 7.2 Shared Data and Cloning Boundaries
 
-- body 缓冲、配置回调、cookie store、派生客户端：`Bytes` / `Arc` 引用计数。
-- `Request::try_clone`：克隆 method/uri/headers/version/extensions；body 仅 `Bytes`/`Empty` 可用。HeaderMap 的 clone 是有分配的小拷贝，只在重试/重定向时发生。
-- 若配置了 `default_headers`，请求构造会把默认头与请求头合并；此时请求头优先，合并会复制/合并头表，这是显式配置默认头时的必要成本。
-- 扩展值要求 `Clone`：把重数据包进 `Arc<T>`，扩展 clone 就是 Arc 计数。
-- 中间件若在向下传递后仍需要请求信息，必须在 move 之前摘出（通常是小的 method/uri 快照或 `Arc<T>` 业务上下文）；这是编译器强制的，不会出现隐式深拷贝。
+- Body buffering, configuration callbacks, cookie store, derived clients: `Bytes` / `Arc` reference counting.
+- `Request::try_clone`: clones method/uri/headers/version/extensions; the body is available only for `Bytes`/`Empty`. HeaderMap clone is a small allocating copy, occurring only on retry/redirect.
+- If `default_headers` is configured, request construction merges default headers with request headers; request headers take precedence, and merging copies/merges the header table, a necessary cost when default headers are explicitly configured.
+- Extension values require `Clone`: wrap heavy data in `Arc<T>` so extension cloning is just an Arc count.
+- If middleware still needs request information after passing the request down, it must extract it before the move (usually a small method/uri snapshot or `Arc<T>` business context); this is enforced by the compiler, so implicit deep copies do not occur.
 
-### 7.3 验证手段
+### 7.3 Verification Methods
 
-- `criterion` 基准：0/1/5/10 层空中间件吞吐与延迟、header 修改层、body 直通（Bytes 与 Stream）、重试 clone 成本、阻塞封装开销。
-- 计数分配器测试（`tests/alloc.rs`）：验证正常路径没有 body 字节复制、没有整请求 header 深拷贝，并在关闭全部内置行为时验证 `is_noop` 跳过使整条栈只剩 handler 的 1 次 `BoxFuture` 分配；把分配数固定为回归门禁。
-- 与裸 hyper-util 的基线对比，确认封装开销只来自已知的 BoxFuture 装箱与层逻辑。
+- `criterion` benchmarks: throughput and latency of 0/1/5/10 empty middleware layers, header-modifying layer, body passthrough (Bytes and Stream), retry clone cost, blocking wrapper overhead.
+- Counting allocator test (`tests/alloc.rs`): verifies the normal path has no body byte copies and no whole-request header deep copy, and with all built-in behavior disabled verifies that `is_noop` skipping leaves the entire stack with only the handler's 1 `BoxFuture` allocation; fixes allocation counts as a regression gate.
+- Baseline comparison with bare hyper-util, confirming wrapper overhead comes only from the known BoxFuture boxing and layer logic.
 
-## 8. Feature 与依赖
+## 8. Features and Dependencies
 
-### 8.1 Cargo features
+### 8.1 Cargo Features
 
 ```toml
 [features]
@@ -535,133 +535,133 @@ full = [
   "decompress", "history",
 ]
 
-# 门面 / 传输
-blocking   = []                          # 同步 Client / Response（默认开）
-hyper      = ["dep:hyper", "dep:hyper-util"]  # 真实网络
-mock       = []                          # MockHandler（测试用，轻量）
-rustls-tls = ["hyper", "dep:hyper-rustls"]     # 默认 TLS
-native-tls = ["hyper", "dep:hyper-tls"]        # 备选 TLS（与 rustls-tls 二选一）
+# Facade / transport
+blocking   = []                          # blocking Client / Response (default on)
+hyper      = ["dep:hyper", "dep:hyper-util"]  # real network
+mock       = []                          # MockHandler (for tests, lightweight)
+rustls-tls = ["hyper", "dep:hyper-rustls"]     # default TLS
+native-tls = ["hyper", "dep:hyper-tls"]        # alternative TLS (exclusive with rustls-tls)
 http2      = ["hyper"]                   # HTTP/2 ALPN / prior knowledge
-proxy      = ["hyper"]                   # HTTP/HTTPS CONNECT 代理
+proxy      = ["hyper"]                   # HTTP/HTTPS CONNECT proxy
 
-# 便利功能 / 中间件
+# Convenience features / middleware
 json       = ["dep:serde", "dep:serde_json"]
-multipart  = ["dep:serde"]               # multipart 表单构造
+multipart  = ["dep:serde"]               # multipart form construction
 redirect   = []
 retry      = []
 cookies    = ["dep:cookie"]
 decompress = ["gzip", "deflate", "brotli", "zstd"]
-gzip       = ["dep:async-compression"]   # 细粒度 codec 开关
+gzip       = ["dep:async-compression"]   # fine-grained codec switches
 deflate    = ["dep:async-compression"]
 brotli     = ["dep:async-compression"]
 zstd       = ["dep:async-compression"]
 history    = []
 ```
 
-说明：
+Notes:
 
-- 两个 TLS 后端可单独启用，也可同时编译；同时启用时默认选择 `rustls-tls`（构建脚本给出编译期提示），并可用 `.tls_backend(TlsBackend::NativeTls)` 显式选择 `native-tls`。`full` 只含 `rustls-tls`。
-- 同步/异步：`AsyncClient` 始终可用（核心基于 tokio）；`blocking` 只控制同步门面。`blocking` feature 不引入额外运行时依赖，仍复用 Tokio。
-- 核心流式 body、超时、`on_stats`、`progress`、`sink`、`http_errors` 不做 feature 开关（依赖很轻，属于基础语义）。
-- `decompress` 拆出 codec 级开关，方便只保留需要的解压器；`Accept-Encoding` 按已编译的 codec 生成。
-- `proxy`、`multipart`、`mock`、`history` 默认不开，需要时单独启用或直接用 `full`。
+- The two TLS backends can be enabled individually or compiled together; when both are enabled, `rustls-tls` is selected by default (the build script emits a compile-time notice), and `.tls_backend(TlsBackend::NativeTls)` can explicitly select `native-tls`. `full` contains only `rustls-tls`.
+- Blocking/async: `AsyncClient` is always available (the core is based on tokio); `blocking` only controls the blocking facade. The `blocking` feature introduces no extra runtime dependency and still reuses Tokio.
+- Core streaming body, timeouts, `on_stats`, `progress`, `sink`, and `http_errors` are not feature-gated (dependencies are light, and these are basic semantics).
+- `decompress` is split into codec-level switches so that only the needed decompressors can be kept; `Accept-Encoding` is generated from the compiled codecs.
+- `proxy`, `multipart`, `mock`, and `history` are off by default; enable them individually when needed or use `full`.
 
-### 8.2 依赖概览
+### 8.2 Dependency Overview
 
-- 基础：`http`、`bytes`、`http-body`、`http-body-util`、`futures-core` / `futures-util`、`async-trait`、`url`、`tokio`（rt、time、net、io-util、sync）、`pin-project-lite`、`thiserror`（或手写 Display/source）。
-- 传输：`hyper` 1.x、`hyper-util`（client-legacy、http1、http2、tokio）、`hyper-rustls` + rustls 根证书（webpki-roots / rustls-native-certs）、可选 `hyper-tls`/`native-tls`、可选 proxy 实现（`hyper-http-proxy` 或基于 CONNECT 自实现）。
-- 可选功能：`serde`/`serde_json`、`cookie`、`async-compression`（feature 对应 gzip/brotli/zstd/deflate + tokio）。
-- 开发：`tokio`（test-util、macros）、`criterion`、`tracing`、本地测试 server（hyper server）。
+- Base: `http`, `bytes`, `http-body`, `http-body-util`, `futures-core` / `futures-util`, `async-trait`, `url`, `tokio` (rt, time, net, io-util, sync), `pin-project-lite`, `thiserror` (or hand-written Display/source).
+- Transport: `hyper` 1.x, `hyper-util` (client-legacy, http1, http2, tokio), `hyper-rustls` + rustls root certificates (webpki-roots / rustls-native-certs), optional `hyper-tls`/`native-tls`, optional proxy implementation (`hyper-http-proxy` or a custom implementation based on CONNECT).
+- Optional features: `serde`/`serde_json`, `cookie`, `async-compression` (corresponding features gzip/brotli/zstd/deflate + tokio).
+- Dev: `tokio` (test-util, macros), `criterion`, `tracing`, local test server (hyper server).
 
-### 8.3 代码结构（先单 crate，后续可拆 workspace）
+### 8.3 Code Structure (Single Crate First, Can Split Workspace Later)
 
 ```
 vidalia/
 ├── Cargo.toml
 ├── DESIGN.md
-├── bench-compare/             # 与 reqwest 的等条件 Podman 容器基准及结果
+├── bench-compare/             # equal-condition Podman container benchmarks and results vs reqwest
 ├── src/
-│   ├── lib.rs                  # 对外导出：同步门面、异步别名、Error、RetryPolicy 等
+│   ├── lib.rs                  # public exports: blocking facade, async aliases, Error, RetryPolicy, etc.
 │   ├── core/
 │   │   ├── mod.rs
-│   │   ├── request.rs          # Request + 构造/访问/克隆/缓冲
-│   │   ├── response.rs         # core Response（异步）
-│   │   ├── body.rs             # Body 三态 + http_body 实现
-│   │   ├── options.rs          # Options、HttpVersionPreference、ProxyConfig、TransferStats、Progress、Sink
-│   │   ├── error.rs            # core Error 及辅助类型
-│   │   ├── tls.rs              # TLS 配置与后端选择
-│   │   └── stack.rs            # Handler、Middleware、Next（含 is_noop 跳过）、middleware_fn、栈装配
+│   │   ├── request.rs          # Request + construction/access/clone/buffering
+│   │   ├── response.rs         # core Response (async)
+│   │   ├── body.rs             # Body three states + http_body impl
+│   │   ├── options.rs          # Options, HttpVersionPreference, ProxyConfig, TransferStats, Progress, Sink
+│   │   ├── error.rs            # core Error and helper types
+│   │   ├── tls.rs              # TLS configuration and backend selection
+│   │   └── stack.rs            # Handler, Middleware, Next (including is_noop skipping), middleware_fn, stack assembly
 │   ├── client/
 │   │   ├── mod.rs
-│   │   ├── config.rs           # 同步/异步共享的 builder 配置
-│   │   ├── blocking.rs         # blocking::Client、RequestBuilder、Response（调用线程执行 + 后台 I/O runtime）
-│   │   ├── async_client.rs     # AsyncClient、AsyncRequestBuilder
-│   │   └── request_builder.rs  # 共享的请求构造逻辑
+│   │   ├── config.rs           # builder configuration shared by blocking/async
+│   │   ├── blocking.rs         # blocking::Client, RequestBuilder, Response (calling-thread execution + background I/O runtime)
+│   │   ├── async_client.rs     # AsyncClient, AsyncRequestBuilder
+│   │   └── request_builder.rs  # shared request construction logic
 │   ├── middleware/
-│   │   ├── mod.rs              # 重导出 core 中间件类型 + async_trait
+│   │   ├── mod.rs              # re-exports core middleware types + async_trait
 │   │   ├── http_errors.rs
-│   │   ├── retry.rs            # RetryPolicy（feature retry）
+│   │   ├── retry.rs            # RetryPolicy (feature retry)
 │   │   ├── redirect.rs         # RedirectPolicy
-│   │   ├── cookies.rs          # CookieStore + 内存实现
+│   │   ├── cookies.rs          # CookieStore + in-memory implementation
 │   │   ├── decompress.rs
 │   │   └── history.rs
-│   ├── multipart.rs            # Multipart 表单体（feature multipart）
+│   ├── multipart.rs            # Multipart form body (feature multipart)
 │   ├── transport/
 │   │   ├── mod.rs
-│   │   ├── hyper_transport.rs  # hyper handler、手动连接池、超时/进度/统计
+│   │   ├── hyper_transport.rs  # hyper handler, manual connection pool, timeout/progress/statistics
 │   │   └── mock.rs             # MockHandler
 │   └── util/
-│       ├── uri.rs              # base URI / query / 重定向 URL 解析
+│       ├── uri.rs              # base URI / query / redirect URL parsing
 │       └── headers.rs
-├── tests/                      # 中间件、重定向、重试、cookie、解压、流式、错误体、分配测试
-├── benches/                    # 管道开销基准
-└── examples/                   # 同步、异步、自定义中间件、Mock 测试示例
+├── tests/                      # middleware, redirect, retry, cookie, decompression, streaming, error body, allocation tests
+├── benches/                    # pipeline overhead benchmarks
+└── examples/                   # blocking, async, custom middleware, Mock test examples
 ```
 
-Rust 模块就是文件/目录；先单 crate + features，模块边界保持清楚，等需要第三方独立发布传输/中间件时再按 `vidalia-core`、`vidalia-hyper`、`vidalia-mock` 拆 workspace。
+Rust modules are files/directories; start with a single crate + features, keep module boundaries clear, and split into a `vidalia-core`, `vidalia-hyper`, `vidalia-mock` workspace only when standalone releases of the transport/middleware are needed for third parties.
 
-## 9. 测试与基准
+## 9. Tests and Benchmarks
 
-1. **核心单元测试**：URI 拼接、query 合并、Body 三态/克隆/缓冲、Headers/Extensions、错误断言与 downcast、Options builder 覆盖。
-2. **中间件管道测试（MockHandler）**：洋葱顺序（请求正序、响应逆序）、短路、重试次数与退避、重定向方法/body/敏感头规则、cookie 存取、decompress 流式解码（gzip/br/zstd 测试向量）、http_errors 默认开/关、History 记录、响应扩展与 body 预处理。
-3. **阻塞/异步一致性测试**：同一组用例分别走 `Client` 与 `AsyncClient`；同步客户端在 `#[tokio::test]` 内调用也不 panic；sink 落盘；超时覆盖慢速 body。
-4. **本地 HTTP 集成测试**：起本地 hyper 测试 server，覆盖 HTTP/1.1 keep-alive、HTTP/2（feature）、流式上传/下载、连接中断、超时、TLS（测试证书）与代理（本地测试代理或 CONNECT 模拟，feature）。
-5. **Feature 矩阵**：至少检查 `--no-default-features`、仅 `async + mock`、`full`、以及各 codec 子 feature 组合可编译并通过核心测试；`cargo test --all-features` 为 CI 主入口。
-6. **性能与分配**：criterion 基准 + 计数分配器回归测试（第 7.3 节）。
-7. **文档测试**：README/`lib.rs` 示例可运行（`cargo test --doc`）。
+1. **Core unit tests**: URI joining, query merging, Body three states/clone/buffering, Headers/Extensions, error predicates and downcast, Options builder overrides.
+2. **Middleware pipeline tests (MockHandler)**: onion order (request forward, response reverse), short-circuit, retry counts and backoff, redirect method/body/sensitive-header rules, cookie storage/retrieval, decompress streaming decoding (gzip/br/zstd test vectors), http_errors default on/off, History recording, response extensions and body preprocessing.
+3. **Blocking/async consistency tests**: the same set of cases runs against both `Client` and `AsyncClient`; the blocking client does not panic when called inside `#[tokio::test]`; sink writes to disk; timeout covers slow bodies.
+4. **Local HTTP integration tests**: start a local hyper test server covering HTTP/1.1 keep-alive, HTTP/2 (feature), streaming upload/download, connection interruption, timeouts, TLS (test certificates), and proxy (local test proxy or CONNECT simulation, feature).
+5. **Feature matrix**: at minimum check `--no-default-features`, `async + mock` only, `full`, and that each codec sub-feature combination compiles and passes the core tests; `cargo test --all-features` is the main CI entry point.
+6. **Performance and allocation**: criterion benchmarks + counting allocator regression tests (Section 7.3).
+7. **Doc tests**: README/`lib.rs` examples are runnable (`cargo test --doc`).
 
-## 10. 实施阶段
+## 10. Implementation Phases
 
-1. **阶段 1：核心管道 + 双门面（Mock 可跑）**
-   - 核心类型：Request/Response/Body/Options/Error/Extensions。
-   - Handler/Middleware/Next/middleware_fn、栈装配、默认中间件配置（先用占位/空实现）。
-   - `MockHandler`、阻塞门面（调用线程执行 + 后台 I/O runtime + blocking Response）、异步门面、RequestBuilder 常用方法。
-   - 洋葱顺序、短路、零拷贝 move、错误包装、`http_errors` 真实行为；对应单元测试全部通过。
-2. **阶段 2：hyper 传输**
-   - HTTP/1.1 连接池、流式 body、超时（connect/总超时/body 包装）、on_stats、progress、sink 收尾、请求级配置键缓存、base URI/headers 合并。
-   - 本地测试 server 集成测试。
-3. **阶段 3：内置中间件**
-   - redirect、retry、cookies、decompress、history；body 重放规则与缓冲；对应测试与测试向量。
-4. **阶段 4：TLS / HTTP/2 / 代理**
-   - rustls 默认 + native-tls 备选；ALPN/prefer h2；HTTP 代理与 CONNECT；跨源头剥离等安全测试。
-5. **阶段 5：便利层与收尾**
-   - json、multipart、auth 辅助、阻塞 Response reader、feature 矩阵与文档、示例、基准与分配回归门禁。
+1. **Phase 1: core pipeline + both facades (runnable with Mock)**
+   - Core types: Request/Response/Body/Options/Error/Extensions.
+   - Handler/Middleware/Next/middleware_fn, stack assembly, default middleware configuration (placeholders/empty implementations first).
+   - `MockHandler`, blocking facade (calling-thread execution + background I/O runtime + blocking Response), async facade, common RequestBuilder methods.
+   - Onion order, short-circuit, zero-copy move, error wrapping, real `http_errors` behavior; all corresponding unit tests pass.
+2. **Phase 2: hyper transport**
+   - HTTP/1.1 connection pool, streaming body, timeouts (connect/total timeout/body wrapping), on_stats, progress, sink finishing, per-request config key caching, base URI/headers merging.
+   - Local test server integration tests.
+3. **Phase 3: built-in middleware**
+   - redirect, retry, cookies, decompress, history; body replay rules and buffering; corresponding tests and test vectors.
+4. **Phase 4: TLS / HTTP/2 / proxy**
+   - rustls default + native-tls alternative; ALPN/prefer h2; HTTP proxy and CONNECT; cross-origin header stripping and other security tests.
+5. **Phase 5: convenience layer and wrap-up**
+   - json, multipart, auth helpers, blocking Response reader, feature matrix and documentation, examples, benchmarks, and allocation regression gate.
 
-## 11. 已定决策与后续可选
+## 11. Settled Decisions and Future Options
 
-已定：
+Settled:
 
-- 同步默认，中间件只写一套 async；同步门面由调用线程进入私有 Tokio runtime handle 驱动请求与响应体，后台线程的 runtime 负责 I/O 与定时器。
-- 不用 tower；核心 API 为 `Middleware` trait + 闭包 helper + `Next` 无生命周期。
-- 内置中间件全部通过公开 trait 实现；默认层序如上；业务层默认在 retry/redirect/cookies 之内、decompress 之外。
-- 每次请求/重试/重定向的配置为 `Options`（Checkable typed bag），业务上下文/元数据走 `Request`/`Response` extensions。
-- 单 crate + features；`full` 含 rustls-tls；TLS 后端可同时编译并通过 `TlsBackend` 选择。
-- 内置层的无操作判断集中为 `Middleware::is_noop`，`Next::run` 在装箱前跳过；默认无配置或关闭对应行为时不支付该层 `BoxFuture` 开销。
-- 错误带响应：异步核心错误含核心 `Response`，同步错误含同步 `Response`。
+- Blocking by default, middleware written only once in async; the blocking facade has the calling thread enter a private Tokio runtime handle to drive requests and response bodies, while the background thread's runtime handles I/O and timers.
+- No tower; the core API is the `Middleware` trait + closure helper + lifetime-free `Next`.
+- All built-in middleware are implemented through public traits; the default layer order is as above; business layers are by default inside retry/redirect/cookies and outside decompress.
+- Per-request/retry/redirect configuration is `Options` (checkable typed bag), while business context/metadata goes through `Request`/`Response` extensions.
+- Single crate + features; `full` includes rustls-tls; TLS backends can compile together and be selected via `TlsBackend`.
+- No-op determination for built-in layers is centralized in `Middleware::is_noop`, and `Next::run` skips before boxing; layers with no configuration or with the corresponding behavior disabled do not pay that layer's `BoxFuture` overhead.
+- Errors carry responses: the async core error contains a core `Response`, and the blocking error contains a blocking `Response`.
 
-后续可选（一期不做，设计上留口）：
+Future options (not in phase 1, but the design leaves room):
 
-- `.push_outer()` 一类的外层插入快捷方法（目前用 `.without_default_middleware()` 手动组装满足）。
-- 单请求临时中间件（目前用派生客户端 + request extensions 控制）。
-- 中间件的命名/锚点插入（Guzzle HandlerStack 风格）。
-- HTTP/3、连接池细粒度配置、系统 TLS 与 rustls 同时编译的动态选择、字符集自动检测等。
+- Outer insertion shortcuts such as `.push_outer()` (currently satisfied by manual assembly via `.without_default_middleware()`).
+- Per-request ad hoc middleware (currently controlled by derived clients + request extensions).
+- Named/anchor insertion for middleware (Guzzle HandlerStack style).
+- HTTP/3, fine-grained connection pool configuration, dynamic selection when system TLS and rustls are compiled together, automatic charset detection, etc.
